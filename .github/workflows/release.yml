@@ -1,0 +1,55 @@
+name: release
+
+# Un tag de version (2026.09.100, 2026.09.100-c1…) construit, teste et
+# publie la release avec ses deux archives. Le client de mise à jour lit
+# cette release : le tag doit être identique au fichier VERSION.
+on:
+  push:
+    tags:
+      - "20[0-9][0-9].[0-9][0-9].[0-9][0-9][0-9]"
+      - "20[0-9][0-9].[0-9][0-9].[0-9][0-9][0-9]-c[0-9]*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check tag against VERSION and Makefile
+        run: |
+          test "$GITHUB_REF_NAME" = "$(tr -d '\r\n' < VERSION)"
+          grep -qxF "VERSION := $GITHUB_REF_NAME" Makefile
+
+      - name: Release notes from CHANGELOG
+        run: |
+          awk -v t="[$GITHUB_REF_NAME]" '
+            /^## / { if (f) exit; if (index($0, t)) { f = 1; next } }
+            f { print }' CHANGELOG.md > /tmp/notes.md
+          grep -q '[^[:space:]]' /tmp/notes.md
+
+      - name: Install toolchain (MinGW-w64 + Wine + zip)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64 \
+            wine64 xvfb zip unzip curl ffmpeg
+
+      - name: Build and selftest
+        run: |
+          make setup
+          xvfb-run -a make test
+
+      - name: Package
+        run: make zip zip-full
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag \
+            --title "Cantus $GITHUB_REF_NAME" --notes-file /tmp/notes.md \
+            "dist/Cantus-$GITHUB_REF_NAME-win64.zip" \
+            "dist/Cantus-$GITHUB_REF_NAME-win64-full.zip"

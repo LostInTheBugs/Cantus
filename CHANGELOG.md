@@ -2,12 +2,16 @@
 
 All notable changes to Cantus are documented in this file.
 
-## [Unreleased]
+## [2026.09.100-c1] — 2026-12-25 — Podcasts service hardened, build repaired
 
 ### Security
 - **Podcasts service hardened**: it now listens on this machine only
   (127.0.0.1) and validates the requests it receives. Downloaded episodes
   must be saved as an audio file.
+
+### Changed
+- **Releases are now built by GitHub**: pushing a version tag builds, tests
+  and publishes the two archives.
 
 ### Fixed
 - **Automatic build repaired**: `make setup` now fetches a pinned and
