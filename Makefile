@@ -4,7 +4,7 @@
 #
 # Dépendances (à laisser dans vendor/) :
 #   - vendor/miniaudio.h           (miniaudio 0.11.x, mono-fichier)
-#   - vendor/ffmpeg/               (FFmpeg n8.1 win64-lgpl-shared, BtbN)
+#   - vendor/ffmpeg/               (FFmpeg n9.1 win64-lgpl-shared, BtbN)
 #
 # Usage :
 #   make            -> bin/Cantus.exe + DLLs FFmpeg
@@ -134,17 +134,26 @@ build/core_cd.o: src/cd.c Makefile
 # ----------------------------------------------------------------------
 # Dépendances vendor (miniaudio + FFmpeg LGPL) — utilisé par la CI
 # ----------------------------------------------------------------------
+# Build FFmpeg datée (l'URL « latest » change de version sans prévenir).
+# Doit fournir les versions de DLL listées dans FFMPEG_DLLS.
+FFMPEG_URL := https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n9.1-7-gb19b76de55-win64-lgpl-shared-9.1.zip
+FFMPEG_SHA256 := 6a8af335105d39a89a4314b03d913e5e2d37a54301ba3c88e9d4a02b04fdced7
+
 setup: dirs
 	@mkdir -p vendor
 	@test -f vendor/miniaudio.h || (echo "==> miniaudio 0.11.25"; \
-	 curl -L -o vendor/miniaudio.h https://raw.githubusercontent.com/mackron/miniaudio/0.11.25/miniaudio.h)
-	@test -d vendor/ffmpeg/bin || (echo "==> FFmpeg n8.1 win64-lgpl-shared (BtbN)"; \
-	 mkdir -p vendor/ffmpeg; \
-	 curl -L -o /tmp/ffmpeg.zip https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-win64-lgpl-shared-8.1.zip && \
+	 curl -fL --retry 3 -o vendor/miniaudio.h https://raw.githubusercontent.com/mackron/miniaudio/0.11.25/miniaudio.h)
+	@test -f vendor/ffmpeg/bin/avcodec-63.dll || (echo "==> FFmpeg n9.1 win64-lgpl-shared (BtbN)"; \
+	 mkdir -p vendor/ffmpeg && rm -rf /tmp/ff && \
+	 curl -fL --retry 3 -o /tmp/ffmpeg.zip $(FFMPEG_URL) && \
+	 echo "$(FFMPEG_SHA256)  /tmp/ffmpeg.zip" | sha256sum -c - && \
 	 unzip -q /tmp/ffmpeg.zip -d /tmp/ff && \
 	 cp -r /tmp/ff/ffmpeg-*/bin /tmp/ff/ffmpeg-*/lib /tmp/ff/ffmpeg-*/include vendor/ffmpeg/ && \
 	 cp /tmp/ff/ffmpeg-*/LICENSE.txt vendor/ffmpeg/ && \
 	 rm -rf /tmp/ff /tmp/ffmpeg.zip)
+	@# whisper.cpp n'est pas dans l'archive FFmpeg : binaires versionnés ici
+	@test -f vendor/ffmpeg/bin/whisper-cli.exe || \
+	 cp repo/ffmpeg/whisper-cli.exe repo/ffmpeg/whisper.dll repo/ffmpeg/ggml*.dll vendor/ffmpeg/bin/
 
 # ----------------------------------------------------------------------
 # Fichiers de test (générés avec ffmpeg Linux)
@@ -203,10 +212,15 @@ plugins-examples: $(BIN)
 # ----------------------------------------------------------------------
 # Tests sous Wine (lecture, vitesse, pause, stop, fin de fichier)
 # ----------------------------------------------------------------------
+# Debian/Ubuntu n'installent pas toujours wine64 dans le PATH
+WINE ?= $(firstword $(shell command -v wine64) $(wildcard /usr/lib/wine/wine64) wine)
+
 test: all core plugins-examples test-samples
-	cd bin && wine64 ./Cantus.exe --selftest ../test/test.mp3 ../test/test.mp4; \
+	rm -f bin/selftest.log
+	cd bin && $(WINE) ./Cantus.exe --selftest ../test/test.mp3 ../test/test.mp4; \
 	echo "exit code = $$?"; \
-	echo "--- selftest.log ---"; cat selftest.log
+	echo "--- selftest.log ---"; cat selftest.log && \
+	grep -q "SELFTEST PASS" selftest.log
 
 # ----------------------------------------------------------------------
 # Archive portable pour Windows 11

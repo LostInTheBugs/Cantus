@@ -9,7 +9,7 @@ Third-party components distributed in the release archives
 -----------------------------------------------------------
 
 - FFmpeg (libavformat, libavcodec, libavutil, libswresample)
-  Built from the BtbN "win64-lgpl-shared" builds (FFmpeg n8.1),
+  Built from the BtbN "win64-lgpl-shared" builds (FFmpeg 9.x),
   licensed under the GNU Lesser General Public License v2.1 or later.
   These libraries are linked dynamically (separate DLLs shipped next
   to Cantus.exe) and are NOT covered by this project's MIT

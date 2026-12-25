@@ -2,6 +2,19 @@
 
 All notable changes to Cantus are documented in this file.
 
+## [Unreleased]
+
+### Security
+- **Podcasts service hardened**: it now listens on this machine only
+  (127.0.0.1) and validates the requests it receives. Downloaded episodes
+  must be saved as an audio file.
+
+### Fixed
+- **Automatic build repaired**: `make setup` now fetches a pinned and
+  checksummed FFmpeg 9.1 build (the DLL versions the project expects) and
+  adds the whisper.cpp binaries from `repo/ffmpeg/`. `make test` finds Wine
+  on Ubuntu and fails when the selftest does not pass.
+
 ## [2026.09.100] — 2026-09-13 — Renamed to Cantus (new name, new logo)
 
 ### Changed — the project is now called Cantus

@@ -16,7 +16,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64 \
-            wine64 xvfb zip curl ffmpeg
+            wine64 xvfb zip unzip curl ffmpeg
 
       - name: Fetch vendor (miniaudio + FFmpeg LGPL)
         run: make setup

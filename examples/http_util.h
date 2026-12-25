@@ -130,6 +130,7 @@ static inline int http_post_is_json(const char* req)
         p = strchr(p, '\n');
         if (!p) return 0;
         p++;
+        if (*p == '\r' || *p == '\n') return 0;   /* fin des en-têtes */
         if (!_strnicmp(p, "Content-Type:", 13)) {
             const char* v = p + 13;
             while (*v == ' ' || *v == '\t') v++;
@@ -138,6 +139,31 @@ static inline int http_post_is_json(const char* req)
             return len >= 16 && !_strnicmp(v, "application/json", 16);
         }
     }
+}
+
+/* Copie la valeur d'un en-tête (nom sans « : », casse ignorée) dans out.
+ * Ne cherche que dans les en-têtes, jamais dans le corps.
+ * Retourne 1 si l'en-tête est présent, 0 sinon (out = ""). */
+static inline int http_header(const char* req, const char* name,
+                              char* out, size_t out_size)
+{
+    size_t nl = strlen(name);
+    const char* p = req;
+    out[0] = 0;
+    while ((p = strchr(p, '\n')) != NULL) {
+        p++;
+        if (*p == '\r' || *p == '\n') return 0;   /* fin des en-têtes */
+        if (_strnicmp(p, name, nl) || p[nl] != ':') continue;
+        p += nl + 1;
+        while (*p == ' ' || *p == '\t') p++;
+        size_t len = strcspn(p, "\r\n");
+        while (len && (p[len - 1] == ' ' || p[len - 1] == '\t')) len--;
+        if (len >= out_size) len = out_size - 1;
+        memcpy(out, p, len);
+        out[len] = 0;
+        return 1;
+    }
+    return 0;
 }
 
 #endif /* MP_HTTP_UTIL_H */
