@@ -16,6 +16,7 @@ typedef struct {
     int   web_enabled;         /* serveur web activé */
     int   web_port;            /* port (0 = premier port libre) */
     int   web_audio;           /* 0 = PC, 1 = téléphone, 2 = les deux */
+    char  web_code[32];        /* code d'accès (A-Z a-z 0-9 ; vide = aucun) */
     char  web_ips[1024];       /* IP écoutées ("ip1;ip2;..." ; vide = toutes) */
     int   shuffle;             /* mode aléatoire */
     int   fs_screens;          /* nb d'écrans pour le plein écran (0 = simple) */
@@ -45,5 +46,9 @@ void config_load(void);
 
 /* Sauvegarde la configuration. */
 void config_save(void);
+
+/* Copie un code d'accès en ne gardant que les lettres et chiffres ASCII
+ * (il voyage dans un cookie et une adresse). */
+void config_set_web_code(const char* code);
 
 #endif /* MP_CONFIG_H */

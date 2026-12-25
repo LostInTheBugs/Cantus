@@ -229,7 +229,7 @@ static DWORD WINAPI stream_thread(LPVOID arg)
         if (!inet) { Sleep(1000); continue; }
         char path[64];
         snprintf(path, sizeof(path), "/stream");
-        HINTERNET conn = InternetConnectA(inet, "127.0.0.1", (INTERNET_PORT)CC_PORT,
+        HINTERNET conn = InternetConnectA(inet, "127.0.0.1", (INTERNET_PORT)cc_port(),
                                           NULL, NULL, INTERNET_SERVICE_HTTP, 0, 0);
         if (!conn) { InternetCloseHandle(inet); Sleep(1000); continue; }
         HINTERNET h = HttpOpenRequestA(conn, "GET", path, NULL, NULL, NULL,

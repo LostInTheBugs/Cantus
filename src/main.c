@@ -47,90 +47,7 @@ void playlist_win_rebuild(void);        /* reconstruit la liste */
 
 /* 1 si le plugin podcasts du moteur est présent ET actif (le service
  * répond sur le port 8082). Résultat mis en cache. */
-/* GET brut vers le REST du moteur (8080) : retourne le corps (malloc) ou NULL */
-static char* engine_http_get(const char* path, int* out_len)
-{
-    wchar_t url[1200];
-    char upath[1024];
-    snprintf(upath, sizeof(upath), "http://127.0.0.1:8080%s", path);
-    MultiByteToWideChar(CP_UTF8, 0, upath, -1, url, 1200);
-    HINTERNET inet = InternetOpenW(L"Cantus", INTERNET_OPEN_TYPE_DIRECT,
-                                   NULL, NULL, 0);
-    if (!inet) return NULL;
-    DWORD to = 15000;
-    InternetSetOptionW(inet, INTERNET_OPTION_CONNECT_TIMEOUT, &to, sizeof(to));
-    InternetSetOptionW(inet, INTERNET_OPTION_RECEIVE_TIMEOUT, &to, sizeof(to));
-    HINTERNET uh = InternetOpenUrlW(inet, url, NULL, 0,
-                                    INTERNET_FLAG_RELOAD |
-                                    INTERNET_FLAG_NO_CACHE_WRITE, 0);
-    if (!uh) { InternetCloseHandle(inet); return NULL; }
-    char buf[4096];
-    int cap = 8192, len = 0;
-    char* resp = (char*)malloc(cap);
-    if (!resp) { InternetCloseHandle(uh); InternetCloseHandle(inet); return NULL; }
-    for (;;) {
-        DWORD got = 0;
-        if (!InternetReadFile(uh, buf, sizeof(buf), &got) || got == 0) break;
-        if (len + (int)got + 1 > cap) {
-            cap = (len + (int)got + 1) * 2;
-            char* nb = (char*)realloc(resp, cap);
-            if (!nb) { free(resp); InternetCloseHandle(uh); InternetCloseHandle(inet); return NULL; }
-            resp = nb;
-        }
-        memcpy(resp + len, buf, got);
-        len += (int)got;
-    }
-    InternetCloseHandle(uh);
-    InternetCloseHandle(inet);
-    resp[len] = 0;
-    if (out_len) *out_len = len;
-    return resp;
-}
-
 static int g_podcasts_cached = -1;
-
-/* POST JSON vers le REST du moteur (8080) : retourne le corps (malloc) ou NULL */
-static char* engine_http_post(const char* path, const char* body, int* out_len)
-{
-    wchar_t url[1200];
-    char upath[1024];
-    snprintf(upath, sizeof(upath), "http://127.0.0.1:8080%s", path);
-    MultiByteToWideChar(CP_UTF8, 0, upath, -1, url, 1200);
-    HINTERNET inet = InternetOpenW(L"Cantus", INTERNET_OPEN_TYPE_DIRECT,
-                                   NULL, NULL, 0);
-    if (!inet) return NULL;
-    DWORD to = 15000;
-    InternetSetOptionW(inet, INTERNET_OPTION_CONNECT_TIMEOUT, &to, sizeof(to));
-    InternetSetOptionW(inet, INTERNET_OPTION_RECEIVE_TIMEOUT, &to, sizeof(to));
-    const wchar_t* hdrs = L"Content-Type: application/json\r\n";
-    HINTERNET uh = InternetOpenUrlW(inet, url, hdrs, -1,
-                                    INTERNET_FLAG_RELOAD |
-                                    INTERNET_FLAG_NO_CACHE_WRITE, 0);
-    if (!uh) { InternetCloseHandle(inet); return NULL; }
-    DWORD wr = 0;
-    InternetWriteFile(uh, body, (DWORD)strlen(body), &wr);
-    char buf[4096];
-    int cap = 8192, len = 0;
-    char* resp = (char*)malloc(cap);
-    if (!resp) { InternetCloseHandle(uh); InternetCloseHandle(inet); return NULL; }
-    for (;;) {
-        DWORD got = 0;
-        if (!InternetReadFile(uh, buf, sizeof(buf), &got) || got == 0) break;
-        if (len + (int)got + 1 > cap) {
-            cap = (len + (int)got + 1) * 2;
-            char* nb = (char*)realloc(resp, cap);
-            if (!nb) { free(resp); InternetCloseHandle(uh); InternetCloseHandle(inet); return NULL; }
-            resp = nb;
-        }
-        memcpy(resp + len, buf, got);
-        len += (int)got;
-    }
-    InternetCloseHandle(uh);
-    InternetCloseHandle(inet);
-    resp[len] = 0;
-    if (out_len) *out_len = len;
-    return resp;
-}
 
 static int podcasts_available(void)
 {
@@ -483,6 +400,7 @@ static int host_svc_port(const char* name)
 static const char* host_svc_ips(const char* name)
 {
     if (!name) return "";
+    if (!strcmp(name, "web_code")) return g_cfg.web_code;
     if (!strcmp(name, "rest")) return g_cfg.svc_rest_ips;
     if (!strcmp(name, "upnp")) return g_cfg.svc_upnp_ips;
     if (!strcmp(name, "rtp"))  return g_cfg.svc_rtp_ips;
@@ -1249,6 +1167,8 @@ static void do_open_folder_dialog(void)
 #define IDC_WEB_PORT_LBL 1001
 #define IDC_WEB_AUD_LBL 1002
 #define IDC_WEB_LIST_LBL 1003
+#define IDC_WEB_CODE    2005
+#define IDC_WEB_CODE_LBL 1011
 #define IDC_PLG_LBL     1004
 #define IDC_UPD_LBL     1005
 #define IDC_ABT_L1      1006
@@ -1402,6 +1322,11 @@ static INT_PTR CALLBACK web_dlg_proc(HWND h, UINT m, WPARAM w, LPARAM l)
             ListView_SetItemText(lv, i, 1, g_web_ip_list[i].name);
             ListView_SetCheckState(lv, i, web_ip_checked(g_web_ip_list[i].ip));
         }
+        wchar_t code[32];
+        utf8_to_wide(g_cfg.web_code, code, 32);
+        SetDlgItemTextW(h, IDC_WEB_CODE, code);
+        SendDlgItemMessageW(h, IDC_WEB_CODE, EM_LIMITTEXT, 31, 0);
+        SetDlgItemTextW(h, IDC_WEB_CODE_LBL, lang_get("web_code"));
         SetDlgItemTextW(h, IDC_WEB_CHK, lang_get("web_enable"));
         SetDlgItemTextW(h, IDC_WEB_PORT_LBL, lang_get("web_port"));
         SetDlgItemTextW(h, IDC_WEB_AUD_LBL, lang_get("web_audio_out"));
@@ -1434,6 +1359,22 @@ static INT_PTR CALLBACK web_dlg_proc(HWND h, UINT m, WPARAM w, LPARAM l)
             g_web_audio = audio;
             strncpy(g_web_ips_cfg, ips, sizeof(g_web_ips_cfg) - 1);
             g_web_ips_cfg[sizeof(g_web_ips_cfg) - 1] = 0;
+            wchar_t codew[32];
+            char code[128];
+            GetDlgItemTextW(h, IDC_WEB_CODE, codew, 32);
+            WideCharToMultiByte(CP_UTF8, 0, codew, -1, code, sizeof(code),
+                                NULL, NULL);
+            char prev[sizeof(g_cfg.web_code)];
+            strcpy(prev, g_cfg.web_code);
+            config_set_web_code(code);
+            /* un code nettoyé de ses caractères refusés ne serait pas
+             * celui que l'utilisateur croit avoir choisi */
+            if (strcmp(code, g_cfg.web_code) != 0) {
+                strcpy(g_cfg.web_code, prev);
+                MessageBoxW(h, lang_get("web_code_err"),
+                            lang_get("web_dlg_title"), MB_ICONWARNING);
+                return TRUE;
+            }
             web_save_config();
             web_apply();
             EndDialog(h, 1);
@@ -1509,8 +1450,7 @@ static void plugins_refresh(HWND h)
      * avec la mention (engine) — case en lecture seule */
     g_engine_plugins_start = row;
     {
-        int elen = 0;
-        char* eresp = engine_http_get("/api/plugins", &elen);
+        char* eresp = cc_http("GET", "/api/plugins", NULL);
         if (eresp) {
             int cnt = 0;
             const char* pp = eresp;
@@ -1657,8 +1597,7 @@ static INT_PTR CALLBACK plugins_dlg_proc(HWND h, UINT m, WPARAM w, LPARAM l)
                     char body[192];
                     snprintf(body, sizeof(body),
                              "{\"file\":\"%s\"}", g_engine_files[eidx]);
-                    int elen = 0;
-                    char* r = engine_http_post("/api/plugins/del", body, &elen);
+                    char* r = cc_http("POST", "/api/plugins/del", body);
                     if (r) {
                         if (strstr(r, "\"error\":\"protected\""))
                             MessageBoxW(h,
@@ -2680,13 +2619,12 @@ static INT_PTR CALLBACK repo_dlg_proc(HWND h, UINT m, WPARAM w, LPARAM l)
                 }
             }
         } else if (LOWORD(w) == IDC_REPO_DLALL) {
-            /* Update all : télécharge tous les plugins moteur/runtime
-             * du repository ; les fichiers verrouillés par le moteur
+            /* Update all : télécharge les plugins INSTALLÉS du
+             * repository (jamais un plugin que l'utilisateur n'a pas) ; les fichiers verrouillés par le moteur
              * sont retentés après un arrêt/redémarrage automatique */
             int ok_n = 0, fail_n = 0;
             for (int i = 0; i < g_repo_n; i++) {
-                const char* ty = g_repo_list[i].type;
-                if (ty && (ty[0] == 's' || ty[0] == 'r' || ty[0] == 'e')) {
+                if (repo_is_installed(&g_repo_list[i])) {
                     if (repo_download(g_repo_base, &g_repo_list[i]) == 0)
                         ok_n++;
                     else
@@ -2709,9 +2647,7 @@ static INT_PTR CALLBACK repo_dlg_proc(HWND h, UINT m, WPARAM w, LPARAM l)
                     ok_n = 0;
                     fail_n = 0;
                     for (int i = 0; i < g_repo_n; i++) {
-                        const char* ty = g_repo_list[i].type;
-                        if (ty && (ty[0] == 's' || ty[0] == 'r' ||
-                                   ty[0] == 'e')) {
+                        if (repo_is_installed(&g_repo_list[i])) {
                             if (repo_download(g_repo_base,
                                               &g_repo_list[i]) == 0)
                                 ok_n++;
@@ -2729,7 +2665,7 @@ static INT_PTR CALLBACK repo_dlg_proc(HWND h, UINT m, WPARAM w, LPARAM l)
             } else {
                 wchar_t msg[400];
                 swprintf(msg, 400,
-                    L"All engine plugins are up to date (%d updated).",
+                    L"All installed plugins are up to date (%d updated).",
                     ok_n);
                 MessageBoxW(h, msg, L"Plugin repository", MB_OK);
             }
@@ -2883,7 +2819,7 @@ static char  g_now_desc[8192];
 static int   g_now_ok = 0;          /* 1 = le panneau podcasts s'affiche */
 
 static char  g_trans_file[512];     /* source de la transcription */
-static char  g_trans_text[65536];   /* texte complet affiché */
+static wchar_t* g_trans_text = NULL;  /* texte complet affiché (malloc) */
 static int   g_trans_state = 0;     /* 0 idle, 1 busy, 2 done, 3 error */
 static char  g_trans_err[512];
 static char  g_trans_stage[64];
@@ -3105,6 +3041,27 @@ static int trans_build_script(const char* json, char* out, int outsz)
     return o > 0;
 }
 
+/* Remplace le texte affiché par celui d'une réponse du plugin (mise en
+ * page par segment, sinon texte brut). Retourne 1 s'il y a du texte. */
+static int trans_set_text(const char* resp)
+{
+    /* une ligne affichée est toujours plus courte que son segment JSON */
+    size_t cap = strlen(resp) + 1;
+    char* txt = (char*)malloc(cap);
+    if (!txt) return 0;
+    if (!trans_build_script(resp, txt, (int)cap))
+        pod_json_str(resp, "full_text", txt, (int)cap);
+    now_json_unescape(txt);
+    wchar_t* w = txt[0] ? (wchar_t*)malloc(cap * sizeof(wchar_t)) : NULL;
+    if (w) {
+        utf8_to_wide(txt, w, (int)cap);
+        free(g_trans_text);
+        g_trans_text = w;
+    }
+    free(txt);
+    return w != NULL;
+}
+
 /* charge la transcription sauvegardée d'une source ; 0 si trouvée */
 static int now_fetch_transcript(const char* url)
 {
@@ -3117,12 +3074,7 @@ static int now_fetch_transcript(const char* url)
     if (!resp) return -1;
     int rc = -1;
     if (strstr(resp, "\"full_text\"")) {
-        char txt[65536];
-        if (!trans_build_script(resp, txt, sizeof(txt)))
-            pod_json_str(resp, "full_text", txt, sizeof(txt));
-        if (txt[0]) {
-            now_json_unescape(txt);
-            snprintf(g_trans_text, sizeof(g_trans_text), "%s", txt);
+        if (trans_set_text(resp)) {
             g_trans_scroll = 0;
             rc = 0;
         }
@@ -3154,18 +3106,15 @@ static void now_transcribe_start(void)
     strncpy(g_trans_file, name, sizeof(g_trans_file) - 1);
     g_trans_scroll = 0;
     g_trans_progress = 0;
-    g_trans_text[0] = 0;
+    free(g_trans_text);
+    g_trans_text = NULL;
     g_trans_err[0] = 0;
     int len = 0;
     char* resp = transcribe_http("POST", "/transcribe", body, &len);
     if (resp) {
         /* réponse complète (transcription rapide) ou erreur directe */
         if (strstr(resp, "\"ok\":1") && strstr(resp, "\"full_text\"")) {
-            char txt[65536];
-            if (!trans_build_script(resp, txt, sizeof(txt)))
-                pod_json_str(resp, "full_text", txt, sizeof(txt));
-            now_json_unescape(txt);
-            snprintf(g_trans_text, sizeof(g_trans_text), "%s", txt);
+            trans_set_text(resp);
             g_trans_state = 2;
             free(resp);
             InvalidateRect(g_hwnd, NULL, FALSE);
@@ -3287,7 +3236,8 @@ static void now_panel_update(void)
         strncpy(g_now_url, name, sizeof(g_now_url) - 1);
         g_now_ok = 0;
         g_trans_state = 0;
-        g_trans_text[0] = 0;
+        free(g_trans_text);
+    g_trans_text = NULL;
         g_trans_err[0] = 0;
         g_trans_scroll = 0;
         g_now_retry = 0;
@@ -3355,15 +3305,7 @@ static void now_panel_update(void)
              * les segments) dans la réponse du /progress ; sinon (ancien
              * plugin), repli sur le transcript embarqué du feed */
             if (strstr(resp, "\"full_text\"")) {
-                char txt[65536];
-                /* mise en page : une ligne par segment avec le
-                 * timestamp (format script de dialogue) ; repli sur
-                 * le texte brut si pas de segments */
-                if (!trans_build_script(resp, txt, sizeof(txt)))
-                    pod_json_str(resp, "full_text", txt, sizeof(txt));
-                now_json_unescape(txt);
-                if (txt[0]) {
-                    snprintf(g_trans_text, sizeof(g_trans_text), "%s", txt);
+                if (trans_set_text(resp)) {
                     g_trans_state = 2;
                     g_trans_scroll = 0;
                 } else {
@@ -3514,9 +3456,8 @@ static void now_panel_paint(HDC hdc, const RECT* rc)
                 DrawTextW(hdc, pct, -1, &pr, DT_CENTER | DT_TOP);
             }
             SelectObject(hdc, old);
-        } else if (g_trans_state == 2 && g_trans_text[0]) {
-            wchar_t wtx[70000];
-            utf8_to_wide(g_trans_text, wtx, 70000);
+        } else if (g_trans_state == 2 && g_trans_text) {
+            const wchar_t* wtx = g_trans_text;
             /* hauteur totale enroulée */
             RECT cr = tr;
             HFONT old = (HFONT)SelectObject(hdc, ft_desc);
@@ -3634,10 +3575,19 @@ static void pod_json_str(const char* body, const char* key, char* out, int outsz
     if (!p) return;
     p++;
     while (*p == ' ' || *p == '\t') p++;
-    if (*p != '"') return;
-    p++;
     int n = 0;
-    while (*p && *p != '"' && n < outsz - 1) out[n++] = *p++;
+    if (*p != '"') {   /* nombre */
+        while (*p && strchr("+-.0123456789", *p) && n < outsz - 1)
+            out[n++] = *p++;
+        out[n] = 0;
+        return;
+    }
+    p++;
+    /* s'arrête au guillemet fermant, pas à un guillemet échappé */
+    while (*p && *p != '"' && n < outsz - 2) {
+        if (*p == '\\' && p[1]) out[n++] = *p++;
+        out[n++] = *p++;
+    }
     out[n] = 0;
 }
 
@@ -4662,6 +4612,24 @@ static void do_interface_dialog(void)
 /* ------------------------------------------------------------------ */
 /* Dialog Update (Settings ▸ Update…) : mode + vérification            */
 /* ------------------------------------------------------------------ */
+#define IDC_UPD_NOTES    1033
+#define IDC_UPD_INTERVAL 2012
+static const int g_upd_minutes[] = { 0, 60, 360, 1440 };
+static char g_upd_later[32] = "";   /* version remise à plus tard */
+static int  g_upd_open = 0;         /* fenêtre de mise à jour affichée */
+
+/* (Ré)arme la vérification périodique selon les réglages */
+static void upd_timer_apply(HWND hwnd)
+{
+    int mode = mp_update_get_mode();
+    int min = mp_update_get_interval();
+    if (min > 20000) min = 20000;   /* délai maximal d'un timer Windows */
+    if ((mode == 1 || mode == 3) && min > 0)
+        SetTimer(hwnd, 4, (UINT)min * 60000u, NULL);
+    else
+        KillTimer(hwnd, 4);
+}
+
 static INT_PTR CALLBACK updcfg_dlg_proc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     (void)l;
@@ -4684,6 +4652,16 @@ static INT_PTR CALLBACK updcfg_dlg_proc(HWND h, UINT m, WPARAM w, LPARAM l)
                                                         : BST_UNCHECKED);
         CheckRadioButton(h, 2005, 2006,
                          mp_update_get_channel() ? 2006 : 2005);
+        HWND cb = GetDlgItem(h, IDC_UPD_INTERVAL);
+        static const wchar_t* const labels[] = {
+            L"At startup only", L"Every hour", L"Every 6 hours", L"Every day"
+        };
+        int sel = 0;
+        for (int i = 0; i < 4; i++) {
+            SendMessageW(cb, CB_ADDSTRING, 0, (LPARAM)labels[i]);
+            if (mp_update_get_interval() >= g_upd_minutes[i]) sel = i;
+        }
+        SendMessageW(cb, CB_SETCURSEL, sel, 0);
         return TRUE;
     }
     case WM_COMMAND:
@@ -4700,6 +4678,10 @@ static INT_PTR CALLBACK updcfg_dlg_proc(HWND h, UINT m, WPARAM w, LPARAM l)
             mp_update_set_lag(lag);
             mp_update_set_plugins(IsDlgButtonChecked(h, 2003) ? 1 : 0);
             mp_update_set_channel(IsDlgButtonChecked(h, 2006) ? 1 : 0);
+            int sel = (int)SendDlgItemMessageW(h, IDC_UPD_INTERVAL,
+                                               CB_GETCURSEL, 0, 0);
+            if (sel >= 0 && sel < 4) mp_update_set_interval(g_upd_minutes[sel]);
+            upd_timer_apply(g_hwnd);
             EndDialog(h, 1);
         } else if (LOWORD(w) == IDC_UPD_CHECK) {
             EndDialog(h, 2);   /* vérifier maintenant */
@@ -4730,11 +4712,23 @@ static INT_PTR CALLBACK upd_dlg_proc(HWND h, UINT m, WPARAM w, LPARAM l)
         wchar_t msg[512];
         swprintf(msg, 512, lang_get("upd_new"), mp_update_latest(), MP_VERSION);
         SetDlgItemTextW(h, IDC_UPD_LBL, msg);
+        /* notes de toutes les versions depuis celle-ci */
+        size_t nn = strlen(mp_update_notes()) + 1;
+        wchar_t* notes = (wchar_t*)malloc(nn * sizeof(wchar_t));
+        if (notes) {
+            utf8_to_wide(mp_update_notes(), notes, (int)nn);
+            SendDlgItemMessageW(h, IDC_UPD_NOTES, EM_LIMITTEXT, 0, 0);
+            SetDlgItemTextW(h, IDC_UPD_NOTES, notes);
+            free(notes);
+        }
         SetDlgItemTextW(h, 1, lang_get("upd_now"));
         SetDlgItemTextW(h, 2, lang_get("upd_later"));
         SetDlgItemTextW(h, 3, lang_get("upd_skip"));
         SetWindowTextW(h, lang_get("upd_title"));
-        return TRUE;
+        /* focus sur le bouton : sinon les notes s'affichent sélectionnées
+         * et défilées jusqu'en bas */
+        SetFocus(GetDlgItem(h, 1));
+        return FALSE;
     }
     case WM_COMMAND:
         if (LOWORD(w) == 1)                    EndDialog(h, 1);
@@ -6411,8 +6405,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         SetTimer(hwnd, 2, 33, NULL);    /* rendu visuel ~30 FPS */
         if (mp_update_get_mode() == 1 || mp_update_get_mode() == 3)
             SetTimer(hwnd, 3, 4000, NULL); /* vérif. mises à jour au démarrage */
-        if (mp_update_get_mode() == 3)
-            SetTimer(hwnd, 4, 3600000, NULL); /* mode autonome : toutes les heures */
+        upd_timer_apply(hwnd);
         /* icône de l'application */
         HICON hIcon = LoadIconW(GetModuleHandleW(NULL), MAKEINTRESOURCE(1));
         if (hIcon) {
@@ -6505,7 +6498,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
         }
         if (wp == 4) {
-            /* mode autonome : vérification toutes les heures */
+            /* vérification périodique (Settings ▸ Update…) */
             mp_update_check_async(hwnd, 0);
             return 0;
         }
@@ -6530,13 +6523,19 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 return 0;
             }
         }
+        if (state == 1 && !manual &&
+            (g_upd_open || !strcmp(g_upd_later, mp_update_latest())))
+            return 0;   /* déjà affichée, ou « Plus tard » : pas de rappel
+                         * avant le prochain démarrage */
         if (state == 1) {
             /* avertissement : mise à jour maintenant, plus tard,
              * ou ignorer cette version (seules les suivantes seront
              * proposées) */
+            g_upd_open = 1;
             int r = (int)DialogBoxParamW(GetModuleHandleW(NULL),
                                          MAKEINTRESOURCEW(IDD_UPDATE),
                                          hwnd, upd_dlg_proc, 0);
+            g_upd_open = 0;
             if (r == 3) {
                 mp_update_skip(mp_update_latest());
             } else if (r == 1) {
@@ -6554,7 +6553,8 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                                 lang_get("upd_title"), MB_OK | MB_ICONERROR);
                 }
             }
-            /* r == 2 : plus tard */
+            else snprintf(g_upd_later, sizeof(g_upd_later), "%s",
+                          mp_update_latest());
         } else if (state == 0 && manual) {
             wchar_t msg[256];
             swprintf(msg, 256, lang_get("upd_uptodate"), MP_VERSION);
@@ -6826,11 +6826,9 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmdLine, int nCmdSh
             repo_fetch(json_url, &list, &n);
         }
         if (n > 0) {
-            for (int i = 0; i < n; i++) {
-                const char* ty = list[i].type;
-                if (ty && (ty[0] == 's' || ty[0] == 'r' || ty[0] == 'e'))
-                    repo_download(base, &list[i]);
-            }
+            /* seulement les plugins déjà installés */
+            for (int i = 0; i < n; i++)
+                if (repo_is_installed(&list[i])) repo_download(base, &list[i]);
             repo_free(list, n);
         }
         /* NB : pas de ExitProcess ici — on continue vers l'UI (l'argument
@@ -6902,11 +6900,13 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmdLine, int nCmdSh
     config_migrate_legacy();
     svc_migrate_legacy();
 
+    /* configuration persistante : port du moteur, volume, vitesse,
+     * reprise de session */
+    config_load();
+
     cc_start();
     sp_start();   /* le client joue le flux du moteur (/stream) */
 
-    /* configuration persistante : volume, vitesse, reprise de session */
-    config_load();
     mp_set_log_level(g_cfg.log_level);
 
     sp_set_volume(g_cfg.volume / 100.0f);

@@ -83,6 +83,8 @@ static const struct { const char* key; const wchar_t* val; } g_en[] = {
     { "web_enable",      L"Enable web server (remote control)" },
     { "web_port",        L"Port:" },
     { "web_audio_out",   L"Audio output:" },
+    { "web_code",        L"Access code (letters and digits, empty = none):" },
+    { "web_code_err",    L"The access code can only contain letters A-Z and digits." },
     { "web_listen",      L"Listen on:" },
     { "web_pc",          L"This computer" },
     { "web_phone",       L"Phone" },

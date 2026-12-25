@@ -1,11 +1,18 @@
 #ifndef MP_CLIENT_CORE_H
 #define MP_CLIENT_CORE_H
 
-/* Pont client → moteur (cantus-core.exe, API REST 8080).
+/* Pont client → moteur (cantus-core.exe, API REST, port 8080 par défaut).
  * Le client pilote le moteur par HTTP/JSON et lit son état par polling.
  * En mode défaut, cc_start() lance le moteur s'il ne tourne pas. */
 
-#define CC_PORT 8080   /* défaut ; le moteur lit svc_rest_port */
+#define CC_DEFAULT_PORT 8080
+
+/* Port du moteur : svc_rest_port de config.yml (0 = 8080), comme lui */
+int cc_port(void);
+
+/* Requête brute vers le moteur (body NULL = pas de corps).
+ * Retourne le corps de la réponse (à libérer) ou NULL. */
+char* cc_http(const char* method, const char* path, const char* body);
 
 /* État du moteur (cache, rafraîchi par cc_poll) */
 typedef struct {

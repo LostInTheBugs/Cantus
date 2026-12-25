@@ -82,6 +82,8 @@ web_dlg_title=Serveur web
 web_enable=Activer le serveur web (télécommande)
 web_port=Port :
 web_audio_out=Sortie audio :
+web_code=Code d'accès (lettres et chiffres, vide = aucun) :
+web_code_err=Le code d'accès ne peut contenir que des lettres sans accent et des chiffres.
 web_listen=Écouter sur :
 web_pc=Cet ordinateur
 web_phone=Téléphone

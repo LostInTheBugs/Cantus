@@ -25,11 +25,15 @@
 
 #include "../src/plugin.h"
 #include "http_util.h"
+#include "../src/json_mini.h"
 
 #define TRANSCRIBE_PORT 8083
 #define MAX_OUT 16777216      /* 16 Mo max pour un JSON de sortie */
-#define EXTRACT_TIMEOUT 300   /* s */
-#define WHISPER_TIMEOUT 600   /* s */
+#define EXTRACT_TIMEOUT 1800  /* s : l'épisode peut être lu sur le réseau */
+/* whisper : au moins 10 min, et 10 fois la durée de l'audio (les gros
+ * modèles sont plus lents que le temps réel sur un PC sans GPU) */
+#define WHISPER_MIN_TIMEOUT 600
+#define WHISPER_MAX_TIMEOUT (24 * 3600)
 
 static const mp_host_api* g_h = NULL;
 static volatile LONG g_running = 0;
@@ -39,14 +43,12 @@ static HANDLE g_thread = NULL;
 /* état de la tâche courante (pour /progress) */
 static volatile LONG g_busy = 0;
 static char g_stage[64] = "";
-static char g_source[MAX_PATH * 2] = "";
-/* dernier full_text réussi (renvoyé par /progress quand busy passe à
- * false — le POST /transcribe peut avoir été interrompu par le timeout
- * du client) */
-static char g_last_full[70000] = "";
-/* dernier jeu de segments réussi (JSON) — pour la mise en page de la
- * transcription par paragraphes */
-static char g_last_segs[120000] = "";
+static char g_source[1024] = "";
+/* dernier résultat réussi, champs "full_text" et "segments" en JSON
+ * (renvoyé par /progress quand busy passe à false — le POST /transcribe
+ * peut avoir été interrompu par le timeout du client) */
+static char* g_last_json = NULL;
+static CRITICAL_SECTION g_last_lock;
 /* progression de la transcription : durée totale (parse du stderr
  * ffmpeg) et % courant (parse des lignes [a --> b] de whisper-cli) */
 static double g_dur_sec = 0.0;
@@ -67,87 +69,52 @@ static void log_line(const char* msg)
     if (g_h && g_h->log) g_h->log(msg);
 }
 
-static void json_escape_a(const char* in, char* out, int max)
-{
-    int o = 0;
-    for (int i = 0; in[i] && o < max - 4; i++) {
-        if ((unsigned char)in[i] >= 32 && in[i] != '"' && in[i] != '\\') {
-            out[o++] = in[i];
-        } else {
-            o += snprintf(out + o, max - o, "\\u%04x",
-                          (unsigned char)in[i]);
-        }
-    }
-    out[o] = 0;
-}
-
 /* ------------------------------------------------------------------ */
-static void http_headers(SOCKET c, int code, const char* ctype, int len)
-{
-    char hdr[512];
-    snprintf(hdr, sizeof(hdr),
-        "HTTP/1.1 %d %s\r\n"
-        "Content-Type: %s\r\n"
-        "Content-Length: %d\r\n"
-        "Access-Control-Allow-Origin: *\r\n"
-        "Connection: close\r\n"
-        "\r\n",
-        code, code == 200 ? "OK" : "Not Found",
-        ctype ? ctype : "application/json", len);
-    http_send_all(c, hdr, (int)strlen(hdr));
-}
-
 static void send_body(SOCKET c, const char* body, const char* ctype)
 {
-    http_headers(c, 200, ctype, (int)strlen(body));
-    send(c, body, (int)strlen(body), 0);
+    http_response(c, 200, ctype, body);
 }
 
 static void send_404(SOCKET c)
 {
-    const char* b = "{\"error\":\"not found\"}";
-    http_headers(c, 404, "application/json", (int)strlen(b));
-    send(c, b, (int)strlen(b), 0);
+    http_response(c, 404, "application/json", "{\"error\":\"not found\"}");
+}
+
+/* {"ok":0,"error":"…"} + détail facultatif ; à libérer */
+static char* error_json(const char* error, const char* detail)
+{
+    http_buf b = { 0 };
+    http_buf_printf(&b, "{\"ok\":0,\"error\":");
+    http_buf_json(&b, error);
+    if (detail) {
+        http_buf_printf(&b, ",\"stderr\":");
+        http_buf_json(&b, detail);
+    }
+    http_buf_printf(&b, "}");
+    if (b.oom) { free(b.p); return NULL; }
+    return b.p;
+}
+
+static void send_buf(SOCKET c, http_buf* b)
+{
+    if (b->oom) http_response(c, 500, "text/plain", "out of memory");
+    else http_response_len(c, 200, "application/json", b->p, (int)b->len);
+    free(b->p);
 }
 
 /* ------------------------------------------------------------------ */
-/* JSON helpers (space tolerant — "key": "v" or "key":"v")             */
+/* Lecture JSON                                                        */
 /* ------------------------------------------------------------------ */
-static const char* json_str(const char* body, const char* key,
-                            char* out, int outsz)
+/* Laisse out inchangé si la clé est absente. */
+static void json_str(const char* body, const char* key, char* out, int outsz)
 {
-    char pat[64];
-    snprintf(pat, sizeof(pat), "\"%s\"", key);
-    const char* p = strstr(body, pat);
-    if (!p) return NULL;
-    p += strlen(pat);
-    while (*p == ' ' || *p == '\t') p++;
-    if (*p != ':') return NULL;
-    p++;
-    while (*p == ' ' || *p == '\t') p++;
-    if (*p != '"') return NULL;
-    p++;
-    const char* e = strchr(p, '"');
-    if (!e) return NULL;
-    int n = (int)(e - p);
-    if (n >= outsz) n = outsz - 1;
-    memcpy(out, p, (size_t)n);
-    out[n] = 0;
-    return out;
+    const char* v = json_get(body, key);
+    if (v) json_string(v, out, (size_t)outsz);
 }
 
 static double json_num(const char* body, const char* key, double def)
 {
-    char pat[64];
-    snprintf(pat, sizeof(pat), "\"%s\"", key);
-    const char* p = strstr(body, pat);
-    if (!p) return def;
-    p += strlen(pat);
-    while (*p == ' ' || *p == '\t') p++;
-    if (*p != ':') return def;
-    p++;
-    while (*p == ' ' || *p == '\t') p++;
-    return atof(p);
+    return json_number(json_get(body, key), def);
 }
 
 /* ------------------------------------------------------------------ */
@@ -477,9 +444,12 @@ static int whisper_run(const wchar_t* model, const wchar_t* wav,
     _snwprintf(cmd, 4096,
                L"\"%ls\" -m \"%ls\" -f \"%ls\" -l %ls -oj -of \"%ls\"",
                wexe, model, wav, lang, of);
+    double t = g_dur_sec * 10.0;
+    int timeout = t < WHISPER_MIN_TIMEOUT ? WHISPER_MIN_TIMEOUT :
+                  t > WHISPER_MAX_TIMEOUT ? WHISPER_MAX_TIMEOUT : (int)t;
     char* out = NULL;
     int len = 0;
-    int rc = run_proc(cmd, WHISPER_TIMEOUT, &out, &len);
+    int rc = run_proc(cmd, timeout, &out, &len);
     if (stderr_out) *stderr_out = out ? _strdup(out) : _strdup("");
     if (rc != 0) {
         free(out);
@@ -502,257 +472,142 @@ static int whisper_run(const wchar_t* model, const wchar_t* wav,
 /* ------------------------------------------------------------------ */
 /* Transcription : chemin source → hash → fichier <hash>.json          */
 /* ------------------------------------------------------------------ */
-static void index_update(const char* source, const char* hash)
+static void index_path(wchar_t* out)
 {
     wchar_t dir[MAX_PATH];
     store_dir(dir, MAX_PATH);
+    _snwprintf(out, MAX_PATH, L"%ls\\transcripts_index.json", dir);
+}
+
+static int write_file(const wchar_t* path, const http_buf* b)
+{
+    if (b->oom) return -1;
+    HANDLE hf = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0,
+                            NULL);
+    if (hf == INVALID_HANDLE_VALUE) return -1;
+    DWORD wr = 0;
+    BOOL ok = WriteFile(hf, b->p, (DWORD)b->len, &wr, NULL) && wr == b->len;
+    CloseHandle(hf);
+    return ok ? 0 : -1;
+}
+
+/* {"entries":[{"source":"…","hash":"…"},…]} : remplace ou ajoute */
+static void index_update(const char* source, const char* hash)
+{
     wchar_t ipath[MAX_PATH];
-    _snwprintf(ipath, MAX_PATH, L"%ls\\transcripts_index.json", dir);
+    index_path(ipath);
     char* content = NULL;
     int len = 0;
-    char esc[2048];
-    json_escape_a(source, esc, sizeof(esc));
-    if (read_file_alloc(ipath, &content, &len) == 0) {
-        /* remplace l'entrée existante (même source) ou ajoute */
-        char pat[2200];
-        snprintf(pat, sizeof(pat), "{\"source\":\"%s\",", esc);
-        char* hit = strstr(content, pat);
-        if (hit) {
-            char* e = strchr(hit, '}');
-            if (e) {
-                char newent[2300];
-                snprintf(newent, sizeof(newent),
-                         "{\"source\":\"%s\",\"hash\":\"%s\"}", esc, hash);
-                int pos = (int)(hit - content);
-                int elen = (int)(e - hit + 1);
-                char* nb = (char*)malloc((size_t)len - elen +
-                                         strlen(newent) + 1);
-                if (nb) {
-                    memcpy(nb, content, (size_t)pos);
-                    strcpy(nb + pos, newent);
-                    strcpy(nb + pos + strlen(newent), content + pos + elen);
-                    free(content);
-                    content = nb;
-                    len = (int)strlen(nb);
-                }
-            }
-        } else {
-            /* ajoute avant le ] final */
-            char* br = strrchr(content, ']');
-            if (br) {
-                char newent[2300];
-                snprintf(newent, sizeof(newent),
-                         "%s{\"source\":\"%s\",\"hash\":\"%s\"}]",
-                         len > 2 ? "," : "", esc, hash);
-                int pos = (int)(br - content);
-                char* nb = (char*)malloc((size_t)pos + strlen(newent) + 1);
-                if (nb) {
-                    memcpy(nb, content, (size_t)pos);
-                    strcpy(nb + pos, newent);
-                    free(content);
-                    content = nb;
-                    len = (int)strlen(nb);
-                }
-            }
-        }
-    } else {
-        char* nb = (char*)malloc(4096);
-        if (nb) {
-            snprintf(nb, 4096,
-                     "{\"entries\":[{\"source\":\"%s\",\"hash\":\"%s\"}]}",
-                     esc, hash);
-            content = nb;
-            len = (int)strlen(nb);
-        }
+    if (read_file_alloc(ipath, &content, &len) != 0) content = NULL;
+    http_buf b = { 0 };
+    http_buf_printf(&b, "{\"entries\":[{\"source\":");
+    http_buf_json(&b, source);
+    http_buf_printf(&b, ",\"hash\":\"%s\"}", hash);
+    for (const char* e = json_first(json_get(content, "entries")); e;
+         e = json_next(e)) {
+        char src[2048], h[64];
+        json_string(json_get(e, "source"), src, sizeof(src));
+        json_string(json_get(e, "hash"), h, sizeof(h));
+        if (!src[0] || !strcmp(src, source)) continue;
+        http_buf_printf(&b, ",{\"source\":");
+        http_buf_json(&b, src);
+        http_buf_printf(&b, ",\"hash\":\"%s\"}", h);
     }
-    if (content) {
-        HANDLE hf = CreateFileW(ipath, GENERIC_WRITE, 0, NULL,
-                                CREATE_ALWAYS, 0, NULL);
-        if (hf != INVALID_HANDLE_VALUE) {
-            DWORD wr = 0;
-            WriteFile(hf, content, (DWORD)len, &wr, NULL);
-            CloseHandle(hf);
-        }
-        free(content);
-    }
+    http_buf_printf(&b, "]}");
+    write_file(ipath, &b);
+    free(b.p);
+    free(content);
 }
 
 static int index_find(const char* source, char* hash_out, int hash_sz)
 {
     hash_out[0] = 0;
-    wchar_t dir[MAX_PATH];
-    store_dir(dir, MAX_PATH);
     wchar_t ipath[MAX_PATH];
-    _snwprintf(ipath, MAX_PATH, L"%ls\\transcripts_index.json", dir);
+    index_path(ipath);
     char* content = NULL;
     int len = 0;
     if (read_file_alloc(ipath, &content, &len) != 0) return -1;
-    char esc[2048];
-    json_escape_a(source, esc, sizeof(esc));
-    char pat[2200];
-    snprintf(pat, sizeof(pat), "{\"source\":\"%s\",\"hash\":\"", esc);
-    char* hit = strstr(content, pat);
-    if (hit) {
-        const char* h = hit + strlen(pat);
-        const char* he = strchr(h, '"');
-        if (he) {
-            int hl = (int)(he - h);
-            if (hl >= hash_sz) hl = hash_sz - 1;
-            memcpy(hash_out, h, (size_t)hl);
-            hash_out[hl] = 0;
-        }
+    for (const char* e = json_first(json_get(content, "entries")); e;
+         e = json_next(e)) {
+        char src[2048];
+        json_string(json_get(e, "source"), src, sizeof(src));
+        if (strcmp(src, source) != 0) continue;
+        json_string(json_get(e, "hash"), hash_out, (size_t)hash_sz);
+        break;
     }
     free(content);
     return hash_out[0] ? 0 : -1;
 }
 
+/* result : champs "segments" et "full_text" déjà en JSON */
 static int transcript_save(const char* source, const char* lang,
                            const char* model, double duration_s,
-                           const char* segments_json,
-                           const char* full_text, char* hash_out,
-                           int hash_sz)
+                           const char* result, char* hash, int hash_sz)
 {
-    char hash[64];
-    hash_hex(source, hash, sizeof(hash));
-    if (hash_out) snprintf(hash_out, hash_sz, "%s", hash);
-
+    hash_hex(source, hash, hash_sz);
     SYSTEMTIME st;
     GetSystemTime(&st);
-    char date[64];
-    snprintf(date, sizeof(date), "%04d-%02d-%02dT%02d:%02d:%02dZ",
-             st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute,
-             st.wSecond);
+    http_buf b = { 0 };
+    http_buf_printf(&b, "{\"source\":");
+    http_buf_json(&b, source);
+    http_buf_printf(&b, ",\"date\":\"%04d-%02d-%02dT%02d:%02d:%02dZ\",\"lang\":",
+                    st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute,
+                    st.wSecond);
+    http_buf_json(&b, lang);
+    http_buf_printf(&b, ",\"model\":");
+    http_buf_json(&b, model);
+    http_buf_printf(&b, ",\"duration_s\":%.1f,%s}", duration_s, result);
 
-    char esc_src[2048], esc_txt[65536];
-    json_escape_a(source, esc_src, sizeof(esc_src));
-    json_escape_a(full_text ? full_text : "", esc_txt, sizeof(esc_txt));
-
-    int cap = (int)strlen(segments_json) + 8192;
-    char* body = (char*)malloc((size_t)cap);
-    if (!body) return -1;
-    snprintf(body, cap,
-             "{\"source\":\"%s\",\"date\":\"%s\",\"lang\":\"%s\","
-             "\"model\":\"%s\",\"duration_s\":%.1f,"
-             "\"segments\":%s,\"full_text\":\"%s\"}",
-             esc_src, date, lang, model, duration_s,
-             segments_json ? segments_json : "[]", esc_txt);
-
-    wchar_t dir[MAX_PATH];
+    wchar_t dir[MAX_PATH], fpath[MAX_PATH];
     store_dir(dir, MAX_PATH);
-    wchar_t fpath[MAX_PATH];
     _snwprintf(fpath, MAX_PATH, L"%ls\\%hs.json", dir, hash);
-    HANDLE hf = CreateFileW(fpath, GENERIC_WRITE, 0, NULL,
-                            CREATE_ALWAYS, 0, NULL);
-    int rc = -1;
-    if (hf != INVALID_HANDLE_VALUE) {
-        DWORD wr = 0;
-        if (WriteFile(hf, body, (DWORD)strlen(body), &wr, NULL)) rc = 0;
-        CloseHandle(hf);
-    }
-    free(body);
+    int rc = write_file(fpath, &b);
+    free(b.p);
     if (rc == 0) index_update(source, hash);
     return rc;
 }
 
 /* ------------------------------------------------------------------ */
-/* Conversion du JSON whisper → segments internes + full_text          */
+/* Sortie de whisper → champs "segments" et "full_text"                 */
 /* ------------------------------------------------------------------ */
-static int parse_whisper_json(const char* json, char** segments_out,
-                              char** full_out, double* duration_out)
+/* {"transcription":[{"timestamps":{…},"offsets":{"from":0,"to":5200},
+ *  "text":"…"},…]}. Le résultat (à libérer) n'est jamais tronqué. */
+static char* parse_whisper_json(const char* json, double* duration_out)
 {
-    /* {"transcription":[{"timestamps":{...},"offsets":{"from":0,
-     *  "to":5200},"text":"..."},...]} */
-    char* segs = (char*)malloc(16384);
-    char* full = (char*)malloc(65536);
-    if (!segs || !full) {
-        free(segs);
-        free(full);
-        return -1;
-    }
-    int so = 0, fo = 0;
-    segs[0] = '[';
-    so = 1;
-    full[0] = 0;
+    const char* list = json_get(json, "transcription");
+    if (!list) return NULL;
+    http_buf segs = { 0 }, full = { 0 };
     double max_to = 0.0;
     int first = 1;
-
-    const char* cur = json;
-    while ((cur = strstr(cur, "\"transcription\"")) != NULL) {
-        cur = strchr(cur, '[');
-        if (!cur) break;
-        cur++;
-        while ((cur = strchr(cur, '{')) != NULL) {
-            /* extrait l'objet (gère l'imbrication { } ) */
-            int depth = 0;
-            const char* e = cur;
-            for (; *e; e++) {
-                if (*e == '{') depth++;
-                else if (*e == '}') {
-                    depth--;
-                    if (depth == 0) { e++; break; }
-                }
-            }
-            if (*e == 0) break;
-            char* obj = (char*)malloc((size_t)(e - cur) + 1);
-            if (!obj) break;
-            memcpy(obj, cur, (size_t)(e - cur));
-            obj[e - cur] = 0;
-
-            const char* of = strstr(obj, "\"offsets\"");
-            double from = 0.0, to = 0.0;
-            char txt[8192] = "";
-            if (of) {
-                const char* f = strstr(of, "\"from\"");
-                if (f) {
-                    f = strchr(f, ':');
-                    if (f) from = atof(f + 1);
-                }
-                const char* t = strstr(of, "\"to\"");
-                if (t) {
-                    t = strchr(t, ':');
-                    if (t) to = atof(t + 1);
-                }
-            }
-            json_str(obj, "text", txt, sizeof(txt));
-            /* trim */
-            char* ts = txt;
-            while (*ts == ' ') ts++;
-            int tl = (int)strlen(ts);
-            while (tl > 0 && (ts[tl - 1] == ' ' || ts[tl - 1] == '\n'))
-                ts[--tl] = 0;
-            if (ts[0]) {
-                if (!first) {
-                    if (so < 16380) { segs[so++] = ','; segs[so] = 0; }
-                    if (fo < 65530) { full[fo++] = ' '; full[fo] = 0; }
-                }
-                first = 0;
-                char esc[8192];
-                json_escape_a(ts, esc, sizeof(esc));
-                int need = (int)strlen(esc) + 64;
-                if (so + need < 16384) {
-                    int n = snprintf(segs + so, 16384 - so,
-                                     "{\"start\":%.1f,\"end\":%.1f,"
-                                     "\"text\":\"%s\"}",
-                                     from / 1000.0, to / 1000.0, esc);
-                    so += n;
-                }
-                if (fo + (int)strlen(ts) < 65500) {
-                    int n = snprintf(full + fo, 65536 - fo, "%s", ts);
-                    fo += n;
-                }
-                if (to > max_to) max_to = to;
-            }
-            free(obj);
-            cur = e;
-        }
-        break;
+    http_buf_printf(&segs, "\"segments\":[");
+    http_buf_add(&full, "", 0);
+    for (const char* e = json_first(list); e; e = json_next(e)) {
+        const char* off = json_get(e, "offsets");
+        double from = json_num(off, "from", 0.0);
+        double to = json_num(off, "to", 0.0);
+        char txt[8192];
+        json_string(json_get(e, "text"), txt, sizeof(txt));
+        char* ts = txt + strspn(txt, " \n");
+        size_t tl = strlen(ts);
+        while (tl > 0 && (ts[tl - 1] == ' ' || ts[tl - 1] == '\n'))
+            ts[--tl] = 0;
+        if (!ts[0]) continue;
+        http_buf_printf(&segs, "%s{\"start\":%.1f,\"end\":%.1f,\"text\":",
+                        first ? "" : ",", from / 1000.0, to / 1000.0);
+        http_buf_json(&segs, ts);
+        http_buf_add(&segs, "}", 1);
+        if (!first) http_buf_add(&full, " ", 1);
+        http_buf_add(&full, ts, tl);
+        first = 0;
+        if (to > max_to) max_to = to;
     }
-    if (so > 0) { segs[so] = ']'; segs[so + 1] = 0; }
-    else { segs[0] = '['; segs[1] = ']'; segs[2] = 0; }
-    *segments_out = segs;
-    *full_out = full;
+    http_buf_printf(&segs, "],\"full_text\":");
+    http_buf_json(&segs, full.p);
+    int oom = segs.oom || full.oom;
+    free(full.p);
+    if (oom) { free(segs.p); return NULL; }
     *duration_out = max_to / 1000.0;
-    return 0;
+    return segs.p;
 }
 
 /* ------------------------------------------------------------------ */
@@ -760,7 +615,7 @@ static int parse_whisper_json(const char* json, char** segments_out,
 /* ------------------------------------------------------------------ */
 static void handle_transcribe(SOCKET c, const char* body)
 {
-    char path[MAX_PATH * 2] = "", lang[32] = "auto", model[64] = "medium";
+    char path[1024] = "", lang[32] = "auto", model[64] = "medium";
     json_str(body, "path", path, sizeof(path));
     json_str(body, "lang", lang, sizeof(lang));
     json_str(body, "model", model, sizeof(model));
@@ -770,8 +625,17 @@ static void handle_transcribe(SOCKET c, const char* body)
                   "application/json");
         return;
     }
-    wchar_t wpath[MAX_PATH * 2];
-    MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, MAX_PATH * 2);
+    /* ces valeurs vont sur une ligne de commande */
+    static const char safe[] = "abcdefghijklmnopqrstuvwxyz"
+                               "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-";
+    if (strchr(path, '"') || lang[strspn(lang, safe)] ||
+        model[strspn(model, safe)]) {
+        send_body(c, "{\"ok\":0,\"error\":\"invalid parameter\"}",
+                  "application/json");
+        return;
+    }
+    wchar_t wpath[1024];
+    MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, 1024);
     /* les URL http(s) (épisodes de podcasts en streaming) sont acceptées :
      * ffmpeg les lit directement — pas de contrôle de fichier local */
     int is_url = _strnicmp(path, "http://", 7) == 0 ||
@@ -786,14 +650,19 @@ static void handle_transcribe(SOCKET c, const char* body)
                   "application/json");
         return;
     }
-    g_last_full[0] = 0;
-    g_last_segs[0] = 0;
+    EnterCriticalSection(&g_last_lock);
+    free(g_last_json);
+    g_last_json = NULL;
+    LeaveCriticalSection(&g_last_lock);
     g_dur_sec = 0.0;
     InterlockedExchange(&g_progress, 0);
 
     snprintf(g_source, sizeof(g_source), "%s", path);
     char* resp = NULL;
-    int rc = 0;
+    char* err = NULL;
+    char* jbuf = NULL;
+    char* serr = NULL;
+    char* result = NULL;
 
     /* dossier temporaire */
     char hash[64];
@@ -812,17 +681,8 @@ static void handle_transcribe(SOCKET c, const char* body)
     /* 1) extraction audio */
     snprintf(g_stage, sizeof(g_stage), "extracting");
     log_line("Transcribe: extracting audio...");
-    char* err = NULL;
     if (extract_audio(wpath, wav, &err) != 0) {
-        char msg[1024];
-        snprintf(msg, sizeof(msg),
-                 "{\"ok\":0,\"error\":\"%s\"}", err ? err : "extract failed");
-        free(err);
-        err = NULL;   /* évite le DOUBLE FREE dans cleanup (corrompait
-                       * la réponse envoyée : memory garbage au lieu du
-                       * JSON d'erreur quand l'extraction échoue) */
-        resp = _strdup(msg);
-        rc = -1;
+        resp = error_json(err ? err : "extract failed", NULL);
         goto cleanup;
     }
     log_line("Transcribe: audio extracted");
@@ -845,13 +705,9 @@ static void handle_transcribe(SOCKET c, const char* body)
             log_line("Transcribe: requested model missing, using first "
                      "available model from the models folder");
         } else {
-            char msg[1024];
-            snprintf(msg, sizeof(msg),
-                     "{\"ok\":0,\"error\":\"Model not found - download a "
-                     "whisper.cpp model (e.g. ggml-medium.bin) into "
-                     "%%APPDATA%%\\\\Cantus\\\\whisper-models\\\\\"}");
-            resp = _strdup(msg);
-            rc = -1;
+            resp = error_json("Model not found - download a whisper.cpp "
+                              "model (e.g. ggml-medium.bin) into "
+                              "%APPDATA%\\Cantus\\whisper-models\\", NULL);
             goto cleanup;
         }
     }
@@ -859,71 +715,49 @@ static void handle_transcribe(SOCKET c, const char* body)
     /* 3) whisper */
     snprintf(g_stage, sizeof(g_stage), "transcribing");
     log_line("Transcribe: running whisper...");
-    char* jbuf = NULL;
-    char* serr = NULL;
     wchar_t wlang[32];
     MultiByteToWideChar(CP_UTF8, 0, lang[0] ? lang : "auto", -1,
                         wlang, 32);
     int wrc = whisper_run(mpath, wav, wlang, tmpdir, L"out",
                           &jbuf, &serr);
     if (wrc == -2) {
-        resp = _strdup("{\"ok\":0,\"error\":\"Transcription timed out\"}");
-        rc = -1;
+        resp = error_json("Transcription timed out", NULL);
         goto cleanup;
     }
     if (wrc != 0 || !jbuf) {
-        char msg[2048];
-        snprintf(msg, sizeof(msg),
-                 "{\"ok\":0,\"error\":\"Whisper process failed\","
-                 "\"stderr\":\"%s\"}",
-                 serr && serr[0] ? serr : "");
-        resp = _strdup(msg);
-        rc = -1;
+        resp = error_json("Whisper process failed", serr ? serr : "");
         goto cleanup;
     }
 
-    /* 4) parse + sauvegarde */
-    char* segs = NULL;
-    char* full = NULL;
+    /* 4) lecture + sauvegarde */
     double dur = 0.0;
-    if (parse_whisper_json(jbuf, &segs, &full, &dur) != 0) {
-        resp = _strdup("{\"ok\":0,\"error\":\"Whisper output parse failed\"}");
-        rc = -1;
+    result = parse_whisper_json(jbuf, &dur);
+    if (!result) {
+        resp = error_json("Whisper output parse failed", NULL);
         goto cleanup;
     }
-    wchar_t mname[128];
-    _snwprintf(mname, 128, L"ggml-%hs.bin", model);
-    char mname_u8[128];
-    WideCharToMultiByte(CP_UTF8, 0, mname, -1, mname_u8,
-                        sizeof(mname_u8), NULL, NULL);
-    char hash2[64] = "";
-    if (transcript_save(path, lang, mname_u8, dur, segs, full, hash2,
+    char mname[80], hash2[64];
+    snprintf(mname, sizeof(mname), "ggml-%s.bin", model);
+    if (transcript_save(path, lang, mname, dur, result, hash2,
                         sizeof(hash2)) != 0) {
-        resp = _strdup("{\"ok\":0,\"error\":\"Transcript save failed\"}");
-        rc = -1;
+        resp = error_json("Transcript save failed", NULL);
         goto cleanup;
     }
     log_line("Transcribe: done");
     {
-        char escf[65536];
-        json_escape_a(full ? full : "", escf, sizeof(escf));
-        int cap = (int)strlen(segs) + 7000;
-        resp = (char*)malloc((size_t)cap);
-        if (resp) {
-            snprintf(resp, cap,
-                     "{\"ok\":1,\"hash\":\"%s\",\"lang\":\"%s\","
-                     "\"model\":\"ggml-%s.bin\",\"duration_s\":%.1f,"
-                     "\"segments\":%s,\"full_text\":\"%s\"}",
-                     hash2, lang, model, dur, segs, escf);
-        }
-        rc = 0;
+        http_buf b = { 0 };
+        http_buf_printf(&b, "{\"ok\":1,\"hash\":\"%s\",\"lang\":", hash2);
+        http_buf_json(&b, lang);
+        http_buf_printf(&b, ",\"model\":");
+        http_buf_json(&b, mname);
+        http_buf_printf(&b, ",\"duration_s\":%.1f,%s}", dur, result);
+        if (b.oom) free(b.p);
+        else resp = b.p;
     }
-    if (full)
-        strncpy(g_last_full, full, sizeof(g_last_full) - 1);
-    if (segs)
-        strncpy(g_last_segs, segs, sizeof(g_last_segs) - 1);
-    free(segs);
-    free(full);
+    EnterCriticalSection(&g_last_lock);
+    g_last_json = result;
+    LeaveCriticalSection(&g_last_lock);
+    result = NULL;
 
 cleanup:
     /* nettoie le dossier temporaire */
@@ -935,6 +769,9 @@ cleanup:
         RemoveDirectoryW(tmpdir);
     }
     free(err);
+    free(jbuf);
+    free(serr);
+    free(result);
     InterlockedExchange(&g_busy, 0);
     g_stage[0] = 0;
     g_source[0] = 0;
@@ -945,7 +782,6 @@ cleanup:
         send_body(c, "{\"ok\":0,\"error\":\"internal error\"}",
                   "application/json");
     }
-    (void)rc;
 }
 
 /* ------------------------------------------------------------------ */
@@ -955,9 +791,8 @@ static void handle_models(SOCKET c)
 {
     wchar_t dir[MAX_PATH];
     models_dir(dir, MAX_PATH);
-    char out[8192];
-    int o = 0;
-    o += snprintf(out + o, sizeof(out) - o, "{\"models\":[");
+    http_buf b = { 0 };
+    http_buf_printf(&b, "{\"models\":[");
     wchar_t pat[MAX_PATH];
     _snwprintf(pat, MAX_PATH, L"%ls\\ggml-*.bin", dir);
     WIN32_FIND_DATAW fd;
@@ -969,13 +804,12 @@ static void handle_models(SOCKET c)
                 char name[512];
                 WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1, name,
                                     sizeof(name), NULL, NULL);
-                o += snprintf(out + o, sizeof(out) - o, "%s"
-                              "{\"name\":\"%s\",\"size_mb\":%llu}",
-                              first ? "" : ",",
-                              name,
-                              (unsigned long long)(fd.nFileSizeHigh
-                                  ? 0xffffffffULL
-                                  : fd.nFileSizeLow / 1000000ULL));
+                http_buf_printf(&b, "%s{\"name\":", first ? "" : ",");
+                http_buf_json(&b, name);
+                unsigned long long size =
+                    ((unsigned long long)fd.nFileSizeHigh << 32) |
+                    fd.nFileSizeLow;
+                http_buf_printf(&b, ",\"size_mb\":%llu}", size / 1000000ULL);
                 first = 0;
             }
         } while (FindNextFileW(hf, &fd));
@@ -983,8 +817,10 @@ static void handle_models(SOCKET c)
     }
     char dirc[1024];
     WideCharToMultiByte(CP_UTF8, 0, dir, -1, dirc, sizeof(dirc), NULL, NULL);
-    o += snprintf(out + o, sizeof(out) - o, "],\"dir\":\"%s\"}", dirc);
-    send_body(c, out, "application/json");
+    http_buf_printf(&b, "],\"dir\":");
+    http_buf_json(&b, dirc);
+    http_buf_printf(&b, "}");
+    send_buf(c, &b);
 }
 
 /* ------------------------------------------------------------------ */
@@ -994,13 +830,8 @@ static void handle_transcripts(SOCKET c)
 {
     wchar_t dir[MAX_PATH];
     store_dir(dir, MAX_PATH);
-    char* out = (char*)malloc(262144);
-    if (!out) {
-        send_body(c, "[]", "application/json");
-        return;
-    }
-    int o = 0;
-    out[o++] = '[';
+    http_buf b = { 0 };
+    http_buf_add(&b, "[", 1);
     wchar_t pat[MAX_PATH];
     _snwprintf(pat, MAX_PATH, L"%ls\\*.json", dir);
     WIN32_FIND_DATAW fd;
@@ -1030,21 +861,22 @@ static void handle_transcripts(SOCKET c)
                                 sizeof(hash), NULL, NULL);
             char* dot = strchr(hash, '.');
             if (dot) *dot = 0;
-            int n = snprintf(out + o, 262144 - o,
-                             "%s{\"hash\":\"%s\",\"source\":\"%s\","
-                             "\"date\":\"%s\",\"lang\":\"%s\","
-                             "\"model\":\"%s\",\"duration_s\":%.1f}",
-                             first ? "" : ",", hash, src, date, lang,
-                             model, dur);
-            o += n;
+            http_buf_printf(&b, "%s{\"hash\":\"%s\",\"source\":",
+                            first ? "" : ",", hash);
+            http_buf_json(&b, src);
+            http_buf_printf(&b, ",\"date\":");
+            http_buf_json(&b, date);
+            http_buf_printf(&b, ",\"lang\":");
+            http_buf_json(&b, lang);
+            http_buf_printf(&b, ",\"model\":");
+            http_buf_json(&b, model);
+            http_buf_printf(&b, ",\"duration_s\":%.1f}", dur);
             first = 0;
         } while (FindNextFileW(hf, &fd));
         FindClose(hf);
     }
-    out[o++] = ']';
-    out[o] = 0;
-    send_body(c, out, "application/json");
-    free(out);
+    http_buf_add(&b, "]", 1);
+    send_buf(c, &b);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1103,23 +935,19 @@ static void handle_transcript(SOCKET c, const char* path)
 /* ------------------------------------------------------------------ */
 static void handle_progress(SOCKET c)
 {
-    char body[70000];
+    http_buf b = { 0 };
     if (g_busy) {
-        char src[2048];
-        json_escape_a(g_source, src, sizeof(src));
-        snprintf(body, sizeof(body),
-                 "{\"busy\":true,\"stage\":\"%s\",\"progress\":%d,"
-                 "\"source\":\"%s\"}",
-                 g_stage, (int)g_progress, src);
+        http_buf_printf(&b, "{\"busy\":true,\"stage\":\"%s\",\"progress\":%d,"
+                            "\"source\":", g_stage, (int)g_progress);
+        http_buf_json(&b, g_source);
+        http_buf_printf(&b, "}");
     } else {
-        char escf[65536];
-        json_escape_a(g_last_full, escf, sizeof(escf));
-        snprintf(body, sizeof(body),
-                 "{\"busy\":false,\"full_text\":\"%s\","
-                 "\"segments\":%s}",
-                 escf, g_last_segs[0] ? g_last_segs : "[]");
+        EnterCriticalSection(&g_last_lock);
+        http_buf_printf(&b, "{\"busy\":false,%s}", g_last_json
+                            ? g_last_json : "\"segments\":[],\"full_text\":\"\"");
+        LeaveCriticalSection(&g_last_lock);
     }
-    send_body(c, body, "application/json");
+    send_buf(c, &b);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1244,6 +1072,7 @@ static int pl_init(mp_plugin* self, const mp_host_api* host)
 {
     (void)self;
     g_h = host;
+    InitializeCriticalSection(&g_last_lock);
     return 0;
 }
 

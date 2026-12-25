@@ -21,6 +21,8 @@ refused with 403).
 | GET | `/api/levels` | Audio levels `{l, r}` (client visuals) |
 | POST | `/api/cmd` | Command (JSON) |
 | POST | `/api/config` | Live network configuration (JSON body) |
+| GET | `/api/plugins` | Plugins loaded by the engine |
+| POST | `/api/plugins/del` | Unload and delete an engine plugin: `{"file":"x.dll"}` |
 
 ## GET /api/state
 
@@ -35,9 +37,16 @@ refused with 403).
   "shuffle": 0,        /* 0/1 */
   "name": "01_a.mp3",  /* file name */
   "title": "…", "artist": "…", "album": "…", "year": "…",
-  "items": 12
+  "items": 12,
+  "rev": 7             /* changes whenever the playlist changes */
 }
 ```
+
+## GET /api/plist
+
+`{"items": ["C:\\Music\\a.mp3", …], "titles": ["", …], "rev": 7}` —
+`titles` has one entry per item, empty when only the file name is known.
+Poll `rev` in `/api/state` and reload the playlist when it changes.
 
 ## POST /api/cmd
 
@@ -62,6 +71,7 @@ curl -X POST -H "Content-Type: application/json" \
 | `shuffle` | — | Toggle shuffle |
 | `playidx` | `value` (index) | Play the playlist index |
 | `open` | `path` (folder or file) | Open a folder as playlist or a file |
+| `playlist` | `items`, `start` (index), `play` (0/1) | Replace the playlist (files or stream URLs; an item is a string or `{"url","title"}`) |
 | `shutdown` | — | Stop the engine cleanly |
 | `dj_open_b` | `path` (file) | Load deck B of the DJ mixer |
 | `dj_play_b` | — | Play/pause deck B |
@@ -76,7 +86,8 @@ Live network configuration (no restart needed):
 
 ```sh
 curl -X POST -H "Content-Type: application/json" \
-     -d '{"web_enabled":1,"web_port":8000,"web_ips":"192.168.1.10"}'
+     -d '{"web_enabled":1,"web_port":8000,"web_ips":"192.168.1.10"}' \
+     http://127.0.0.1:8080/api/config
 ```
 
 | Field | Meaning |
@@ -84,6 +95,10 @@ curl -X POST -H "Content-Type: application/json" \
 | `web_enabled` | 0/1 — web server on/off |
 | `web_port` | port of the web server |
 | `web_ips` | `"ip1;ip2"` or empty = all interfaces |
+| `web_code` | access code of the web page (letters and digits; empty = none) |
+| `log_level` | 0 nothing, 1 errors, 2 info, 3 debug |
+
+Only the fields present in the body are changed.
 
 ## Minimal client example (Python)
 

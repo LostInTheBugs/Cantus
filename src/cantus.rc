@@ -32,15 +32,16 @@ BEGIN
 END
 
 /* Dialog "Mise à jour disponible" — ID numérique 106 */
-106 DIALOG 0, 0, 330, 132
+106 DIALOG 0, 0, 330, 250
 STYLE DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
 CAPTION "Update available"
 FONT 8, "MS Shell Dlg"
 BEGIN
     LTEXT "A new version is available :", 1005, 14, 12, 302, 40
-    DEFPUSHBUTTON "Update now", 1, 14, 64, 96, 16
-    PUSHBUTTON "Later", 2, 118, 64, 96, 16
-    PUSHBUTTON "Skip this version", 3, 222, 64, 96, 16
+    EDITTEXT 1033, 14, 56, 302, 158, ES_MULTILINE | ES_READONLY | WS_VSCROLL | WS_TABSTOP
+    DEFPUSHBUTTON "Update now", 1, 14, 224, 96, 16
+    PUSHBUTTON "Later", 2, 118, 224, 96, 16
+    PUSHBUTTON "Skip this version", 3, 222, 224, 96, 16
 END
 /* Dialog "À propos" — ID numérique 107 */
 107 DIALOG 0, 0, 330, 156
@@ -84,16 +85,16 @@ BEGIN
 END
 
 /* Dialog "Update" (Settings ▸ Update…) — ID numérique 109 */
-109 DIALOG 0, 0, 320, 344
+109 DIALOG 0, 0, 320, 372
 STYLE DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
 CAPTION "Update"
 FONT 8, "MS Shell Dlg"
 BEGIN
     GROUPBOX "Update mode", 1017, 12, 8, 296, 96
-    AUTORADIOBUTTON "Automatic (check at startup)", 1018, 24, 24, 272, 12, WS_GROUP | WS_TABSTOP
+    AUTORADIOBUTTON "Automatic (check and notify)", 1018, 24, 24, 272, 12, WS_GROUP | WS_TABSTOP
     AUTORADIOBUTTON "Manual", 1019, 24, 40, 272, 12
     AUTORADIOBUTTON "Disabled", 1020, 24, 56, 272, 12
-    AUTORADIOBUTTON "Fully automatic (check hourly, apply and restart)", 1022, 24, 72, 272, 12
+    AUTORADIOBUTTON "Fully automatic (apply and restart)", 1022, 24, 72, 272, 12
     GROUPBOX "Update type", 1023, 12, 110, 296, 44
     AUTORADIOBUTTON "All updates", 1024, 24, 126, 130, 12, WS_GROUP | WS_TABSTOP
     AUTORADIOBUTTON "Fixes only (-cX)", 1025, 160, 126, 130, 12
@@ -101,15 +102,17 @@ BEGIN
     AUTORADIOBUTTON "Release (stable)", 2005, 24, 176, 130, 12, WS_GROUP | WS_TABSTOP
     AUTORADIOBUTTON "Pre-release (test)", 2006, 160, 176, 130, 12
     GROUPBOX "Plugins", 2004, 12, 210, 296, 44
-    AUTORADIOBUTTON "Update plugins with the program", 2003, 24, 226, 272, 12, WS_GROUP | WS_TABSTOP
+    AUTOCHECKBOX "Update plugins with the program", 2003, 24, 226, 272, 12, WS_GROUP | WS_TABSTOP
     GROUPBOX "Delay before applying / notifying", 1026, 12, 260, 296, 44
     AUTORADIOBUTTON "None", 1027, 24, 276, 56, 12, WS_GROUP | WS_TABSTOP
     AUTORADIOBUTTON "1 day", 1028, 88, 276, 56, 12
     AUTORADIOBUTTON "1 week", 1029, 150, 276, 64, 12
     AUTORADIOBUTTON "1 month", 1030, 222, 276, 70, 12
-    PUSHBUTTON "Check now...", 1021, 12, 314, 92, 18
-    DEFPUSHBUTTON "OK", IDOK, 158, 314, 70, 18
-    PUSHBUTTON "Cancel", IDCANCEL, 238, 314, 70, 18
+    LTEXT "Check for updates:", 2013, 14, 316, 90, 10
+    COMBOBOX 2012, 110, 313, 120, 80, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    PUSHBUTTON "Check now...", 1021, 12, 342, 92, 18
+    DEFPUSHBUTTON "OK", IDOK, 158, 342, 70, 18
+    PUSHBUTTON "Cancel", IDCANCEL, 238, 342, 70, 18
 END
 
 /* Dialog "Network services" (Settings ▸ Network…) — ID numérique 111 */
@@ -128,7 +131,7 @@ BEGIN
     PUSHBUTTON "Cancel", IDCANCEL, 260, 254, 60, 16
 END
 
-104 DIALOG 0, 0, 300, 244
+104 DIALOG 0, 0, 300, 272
 STYLE DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
 CAPTION "Web server"
 FONT 8, "MS Shell Dlg"
@@ -138,10 +141,12 @@ BEGIN
     EDITTEXT 2002, 70, 38, 56, 14, ES_NUMBER | WS_TABSTOP
     LTEXT "Audio output:", 1002, 14, 66, 90, 12
     COMBOBOX 2003, 108, 64, 160, 80, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
-    LTEXT "Listen on:", 1003, 14, 94, 60, 12
-    CONTROL "", 2004, "SysListView32", LVS_REPORT | LVS_SINGLESEL | WS_BORDER | WS_TABSTOP, 14, 108, 272, 102
-    DEFPUSHBUTTON "OK", 1, 92, 218, 60, 16
-    PUSHBUTTON "Cancel", 2, 162, 218, 60, 16
+    LTEXT "Access code (letters and digits, empty = none):", 1011, 14, 94, 180, 12
+    EDITTEXT 2005, 198, 92, 88, 14, ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT "Listen on:", 1003, 14, 122, 60, 12
+    CONTROL "", 2004, "SysListView32", LVS_REPORT | LVS_SINGLESEL | WS_BORDER | WS_TABSTOP, 14, 136, 272, 102
+    DEFPUSHBUTTON "OK", 1, 92, 246, 60, 16
+    PUSHBUTTON "Cancel", 2, 162, 246, 60, 16
 END
 
 /* Dialog "Plugin repository" (Settings ▸ Plugin repository…) — ID 112 */

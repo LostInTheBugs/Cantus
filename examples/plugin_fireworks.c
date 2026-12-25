@@ -42,7 +42,14 @@ static struct { int x, y; BYTE v; } g_stars[70];
 /* Identification                                                      */
 /* ------------------------------------------------------------------ */
 static const char* name(void)        { return "Fireworks"; }
-static const char* version(void)     { return "0.1.0"; }
+static const char* version(void)
+{
+#ifdef MP_BUILD_VERSION
+    return MP_BUILD_VERSION;
+#else
+    return "1.0";
+#endif
+}
 static const char* description(void) { return "Feu d'artifice synchronisé sur la musique"; }
 static unsigned type(void)           { return MP_PLUGIN_VISUAL; }
 

@@ -34,7 +34,14 @@ static HBRUSH   g_black;
 
 /* ------------------------------------------------------------------ */
 static const char* name(void)        { return "3D Spectrum"; }
-static const char* version(void)     { return "0.3.0"; }
+static const char* version(void)
+{
+#ifdef MP_BUILD_VERSION
+    return MP_BUILD_VERSION;
+#else
+    return "1.0";
+#endif
+}
 static const char* description(void) { return "Spectre 3D rotatif (style Spectrum3D)"; }
 static unsigned type(void)           { return MP_PLUGIN_VISUAL; }
 

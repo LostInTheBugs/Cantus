@@ -65,32 +65,14 @@ static void get_local_ip(char* ip, int max)
 /* ------------------------------------------------------------------ */
 /* HTTP                                                                 */
 /* ------------------------------------------------------------------ */
-static void http_headers(SOCKET c, int code, const char* ctype, int len)
-{
-    char hdr[512];
-    snprintf(hdr, sizeof(hdr),
-        "HTTP/1.1 %d %s\r\n"
-        "Content-Type: %s\r\n"
-        "Content-Length: %d\r\n"
-        "Connection: close\r\n"
-        "\r\n",
-        code, code == 200 ? "OK" : "Not Found",
-        ctype ? ctype : "text/xml", len);
-    send(c, hdr, (int)strlen(hdr), 0);
-}
-
 static void send_body(SOCKET c, const char* body, const char* ctype)
 {
-    http_headers(c, 200, ctype, (int)strlen(body));
-    send(c, body, (int)strlen(body), 0);
+    http_response(c, 200, ctype, body);
 }
 
 static void root_desc(SOCKET c)
 {
-    char ip[64];
-    get_local_ip(ip, sizeof(ip));
-    char xml[4096];
-    snprintf(xml, sizeof(xml),
+    send_body(c,
         "<?xml version=\"1.0\"?>\r\n"
         "<root xmlns=\"urn:schemas-upnp-org:device-1-0\">\r\n"
         "<specVersion><major>1</major><minor>0</minor></specVersion>\r\n"
@@ -108,8 +90,7 @@ static void root_desc(SOCKET c)
         "<eventSubURL>/evt/ContentDirectory</eventSubURL>\r\n"
         "</service></serviceList>\r\n"
         "</device>\r\n"
-        "</root>\r\n", ip);
-    send_body(c, xml, "text/xml");
+        "</root>\r\n", "text/xml; charset=\"utf-8\"");
 }
 
 static void scpd(SOCKET c)
@@ -161,61 +142,114 @@ static void scpd(SOCKET c)
     send_body(c, xml, "text/xml");
 }
 
-static void xml_escape(const wchar_t* in, char* out, int max)
+/* Ajoute un texte UTF-8 en échappant les caractères réservés du XML.
+ * Les caractères de contrôle, interdits en XML 1.0, sont retirés. */
+static void buf_xml(http_buf* b, const char* in)
 {
-    int o = 0;
-    for (int i = 0; in[i] && o < max - 16; i++) {
-        if (in[i] == L'&')      { memcpy(out + o, "&amp;", 5); o += 5; }
-        else if (in[i] == L'<') { memcpy(out + o, "&lt;", 4); o += 4; }
-        else if (in[i] == L'>') { memcpy(out + o, "&gt;", 4); o += 4; }
-        else if (in[i] == L'"') { memcpy(out + o, "&quot;", 6); o += 6; }
-        else if (in[i] < 128)   { out[o++] = (char)in[i]; }
-        else                    { o += snprintf(out + o, max - o, "&#%u;",
-                                                 (unsigned)in[i]); }
+    for (; *in; in++) {
+        unsigned char c = (unsigned char)*in;
+        if (c == '&')       http_buf_add(b, "&amp;", 5);
+        else if (c == '<')  http_buf_add(b, "&lt;", 4);
+        else if (c == '>')  http_buf_add(b, "&gt;", 4);
+        else if (c == '"')  http_buf_add(b, "&quot;", 6);
+        else if (c >= 0x20 || c == '\t' || c == '\r' || c == '\n')
+            http_buf_add(b, in, 1);
     }
-    out[o] = 0;
 }
 
-static void soap_browse(SOCKET c)
+/* Contenu texte d'un élément de la requête SOAP ("" si absent) */
+static void soap_arg(const char* body, const char* name, char* out, int max)
 {
-    char ip[64];
+    char open[64];
+    int n = 0;
+    snprintf(open, sizeof(open), "<%s", name);
+    const char* p = strstr(body, open);
+    if (p) p = strchr(p, '>');
+    if (p && p[-1] != '/')
+        for (p++; *p && *p != '<' && n < max - 1; p++) out[n++] = *p;
+    out[n] = 0;
+}
+
+static void didl_item(http_buf* d, int i, const char* ip)
+{
+    const wchar_t* p = g_h->plist_path(i);
+    const wchar_t* base = p ? p : L"";
+    for (const wchar_t* c = base; *c; c++)
+        if (*c == L'\\' || *c == L'/') base = c + 1;
+    char title[1024];
+    if (WideCharToMultiByte(CP_UTF8, 0, base, -1, title, sizeof(title),
+                            NULL, NULL) <= 0)
+        title[0] = 0;
+    http_buf_printf(d, "<item id=\"%d\" parentID=\"0\" restricted=\"1\">"
+                       "<dc:title>", i + 1);
+    buf_xml(d, title);
+    http_buf_printf(d, "</dc:title>"
+                       "<upnp:class>object.item.audioItem.musicTrack</upnp:class>"
+                       "<res protocolInfo=\"http-get:*:audio/x-wav:*\">"
+                       "http://%s:%d/media/%d</res></item>",
+                    ip, net_port(), i);
+}
+
+static void soap_browse(SOCKET c, const char* req)
+{
+    char ip[64], id[32], flag[32], num[16];
     get_local_ip(ip, sizeof(ip));
-    char didl[16384];
+    soap_arg(req, "ObjectID", id, sizeof(id));
+    soap_arg(req, "BrowseFlag", flag, sizeof(flag));
+    soap_arg(req, "StartingIndex", num, sizeof(num));
+    int from = atoi(num);
+    soap_arg(req, "RequestedCount", num, sizeof(num));
+    int want = atoi(num);
     int count = g_h->plist_count();
-    int off = 0;
-    for (int i = 0; i < count && off < (int)sizeof(didl) - 512; i++) {
-        const wchar_t* p = g_h->plist_path(i);
-        const wchar_t* base = p;
-        const wchar_t* bs = wcsrchr(p, L'\\');
-        const wchar_t* fs = wcsrchr(p, L'/');
-        if (bs && (!fs || bs > fs)) base = bs + 1;
-        else if (fs) base = fs + 1;
-        char t[256];
-        xml_escape(base, t, sizeof(t));
-        off += snprintf(didl + off, sizeof(didl) - off,
-            "<item id=\"%d\" parentID=\"0\" restricted=\"1\">"
-            "<dc:title>%s</dc:title>"
-            "<upnp:class>object.item.audioItem.musicTrack</upnp:class>"
-            "<res protocolInfo=\"http-get:*:audio/x-wav:*\">"
-            "http://%s:%d/media/%d</res>"
-            "</item>", i + 1, t, ip, net_port(), i);
+    int returned = 0, total = 0;
+
+    http_buf d = { 0 };
+    http_buf_printf(&d,
+        "<DIDL-Lite xmlns:dc=\"http://purl.org/dc/elements/1.1/\" "
+        "xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\" "
+        "xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\">");
+    int item = atoi(id);   /* 0 = racine, sinon numéro de piste (dès 1) */
+    if (item > 0) {
+        if (item <= count && !strcmp(flag, "BrowseMetadata")) {
+            didl_item(&d, item - 1, ip);
+            returned = total = 1;
+        }
+    } else if (!strcmp(flag, "BrowseMetadata")) {
+        http_buf_printf(&d,
+            "<container id=\"0\" parentID=\"-1\" restricted=\"1\" "
+            "childCount=\"%d\"><dc:title>Cantus</dc:title>"
+            "<upnp:class>object.container</upnp:class></container>", count);
+        returned = total = 1;
+    } else {
+        /* RequestedCount 0 = tout ; le client pagine s'il le souhaite */
+        if (from < 0) from = 0;
+        for (int i = from; i < count && (want <= 0 || returned < want); i++) {
+            didl_item(&d, i, ip);
+            returned++;
+        }
+        total = count;
     }
-    didl[off] = 0;
-    char body[17000];
-    snprintf(body, sizeof(body),
+    http_buf_printf(&d, "</DIDL-Lite>");
+
+    /* <Result> contient le DIDL sous forme de TEXTE : échappé en entier */
+    http_buf b = { 0 };
+    http_buf_printf(&b,
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
         "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" "
         "s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">"
         "<s:Body><u:BrowseResponse "
         "xmlns:u=\"urn:schemas-upnp-org:service:ContentDirectory:1\">"
-        "<Result>&lt;DIDL-Lite xmlns:dc=\"http://purl.org/dc/elements/1.1/\" "
-        "xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\" "
-        "xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\"&gt;"
-        "%s&lt;/DIDL-Lite&gt;</Result>"
-        "<NumberReturned>%d</NumberReturned><TotalMatches>%d</TotalMatches>"
-        "<UpdateID>0</UpdateID>"
-        "</u:BrowseResponse></s:Body></s:Envelope>", didl, count, count);
-    send_body(c, body, "text/xml");
+        "<Result>");
+    if (!d.oom) buf_xml(&b, d.p);
+    http_buf_printf(&b,
+        "</Result><NumberReturned>%d</NumberReturned>"
+        "<TotalMatches>%d</TotalMatches><UpdateID>0</UpdateID>"
+        "</u:BrowseResponse></s:Body></s:Envelope>", returned, total);
+    if (b.oom || d.oom) http_response(c, 500, "text/plain", "out of memory");
+    else http_response_len(c, 200, "text/xml; charset=\"utf-8\"", b.p,
+                           (int)b.len);
+    free(d.p);
+    free(b.p);
 }
 
 static void media_stream(SOCKET c, int idx)
@@ -285,12 +319,12 @@ static void handle_client(SOCKET c)
     } else if (!strcmp(path, "/scpd.xml")) {
         scpd(c);
     } else if (!strcmp(path, "/ctl/ContentDirectory")) {
-        soap_browse(c);
+        soap_browse(c, req);
     } else if (!strncmp(path, "/media/", 7)) {
         int idx = atoi(path + 7);
         media_stream(c, idx);
     } else {
-        http_headers(c, 404, "text/xml", 0);
+        http_response(c, 404, "text/xml", "");
     }
     closesocket(c);
 }
@@ -318,7 +352,9 @@ static DWORD WINAPI http_loop(LPVOID arg)
 /* ------------------------------------------------------------------ */
 /* SSDP                                                                 */
 /* ------------------------------------------------------------------ */
-static void ssdp_reply(const char* st, const char* usn)
+/* Réponse à une recherche : envoyée à l'appareil qui l'a faite */
+static void ssdp_reply(const struct sockaddr_in* to, const char* st,
+                       const char* usn)
 {
     char ip[64];
     get_local_ip(ip, sizeof(ip));
@@ -326,20 +362,32 @@ static void ssdp_reply(const char* st, const char* usn)
     snprintf(msg, sizeof(msg),
         "HTTP/1.1 200 OK\r\n"
         "CACHE-CONTROL: max-age=1800\r\n"
-        "DATE: Thu, 01 Jan 1970 00:00:00 GMT\r\n"
         "EXT:\r\n"
         "LOCATION: http://%s:%d/rootDesc.xml\r\n"
         "SERVER: Cantus/1.0 UPnP/1.0 DLNADOC/1.50\r\n"
         "ST: %s\r\n"
         "USN: %s\r\n"
         "\r\n", ip, net_port(), st, usn);
-    struct sockaddr_in dst;
-    memset(&dst, 0, sizeof(dst));
-    dst.sin_family = AF_INET;
-    dst.sin_port = htons(1900);
-    dst.sin_addr.s_addr = inet_addr("239.255.255.250");
     sendto(g_ssdp_sock, msg, (int)strlen(msg), 0,
-           (struct sockaddr*)&dst, sizeof(dst));
+           (const struct sockaddr*)to, sizeof(*to));
+}
+
+/* Répond pour chaque cible annoncée qui correspond à la recherche */
+static void ssdp_search(const struct sockaddr_in* to, const char* st)
+{
+    static const char* const targets[] = {
+        "upnp:rootdevice", UDN,
+        "urn:schemas-upnp-org:device:MediaServer:1",
+        "urn:schemas-upnp-org:service:ContentDirectory:1"
+    };
+    int all = !strcmp(st, "ssdp:all");
+    for (int i = 0; i < 4; i++) {
+        if (!all && strcmp(st, targets[i]) != 0) continue;
+        char usn[160];
+        if (!strcmp(targets[i], UDN)) snprintf(usn, sizeof(usn), "%s", UDN);
+        else snprintf(usn, sizeof(usn), "%s::%s", UDN, targets[i]);
+        ssdp_reply(to, targets[i], usn);
+    }
 }
 
 static void ssdp_notify(const char* nts)
@@ -408,12 +456,9 @@ static DWORD WINAPI ssdp_loop(LPVOID arg)
             if (n > 0) {
                 buf[n] = 0;
                 if (strstr(buf, "M-SEARCH")) {
-                    ssdp_reply("upnp:rootdevice", UDN "::upnp:rootdevice");
-                    ssdp_reply("urn:schemas-upnp-org:device:MediaServer:1",
-                               UDN "::urn:schemas-upnp-org:device:MediaServer:1");
-                    ssdp_reply("urn:schemas-upnp-org:service:ContentDirectory:1",
-                               UDN "::urn:schemas-upnp-org:service:ContentDirectory:1");
-                    ssdp_reply("ssdp:all", UDN "::upnp:rootdevice");
+                    char st[256];
+                    http_header(buf, "ST", st, sizeof(st));
+                    ssdp_search(&src, st);
                 }
             }
         }

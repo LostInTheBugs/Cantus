@@ -379,6 +379,11 @@ static DWORD WINAPI client_thread(LPVOID arg)
             g_cfg.web_port = (int)json_num(body, "web_port", g_cfg.web_port);
             if (json_get(body, "web_ips"))
                 json_str(body, "web_ips", g_cfg.web_ips, sizeof(g_cfg.web_ips));
+            if (json_get(body, "web_code")) {
+                char code[64];
+                json_str(body, "web_code", code, sizeof(code));
+                config_set_web_code(code);
+            }
             if (json_get(body, "log_level"))
                 core_set_log_level((int)json_num(body, "log_level", 2));
             /* applique à chaud */

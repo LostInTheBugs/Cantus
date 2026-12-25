@@ -30,6 +30,7 @@ int main(void)
     CHECK(!json_first("[]") && !json_first("{}") && !json_first(NULL));
     CHECK(!strcmp(str("\"\\u00e9\\ud83d\\ude00\\n\\/\""), "\xc3\xa9\xf0\x9f\x98\x80\n/"));
     CHECK(!strcmp(str("\"C:\\\\new\""), "C:\\new"));
+    CHECK(!json_get(NULL, "a") && !json_first(NULL));
     CHECK(!strcmp(str("\"C:\\Music\""), "C:\\Music"));
     /* textes tronqués ou invalides : jamais de lecture hors limites */
     const char* cut[] = { "", "{", "{\"a\"", "{\"a\":", "{\"a\":\"x", "{\"a\":[1,",

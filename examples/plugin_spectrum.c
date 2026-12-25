@@ -47,7 +47,14 @@ static HBRUSH   g_brush_peak;            /* pics blancs */
 /* Identification                                                      */
 /* ------------------------------------------------------------------ */
 static const char* name(void)        { return "Spectrum"; }
-static const char* version(void)     { return "0.1.0"; }
+static const char* version(void)
+{
+#ifdef MP_BUILD_VERSION
+    return MP_BUILD_VERSION;
+#else
+    return "1.0";
+#endif
+}
 static const char* description(void) { return "Visualiseur de spectre (FFT 1024, 48 barres log)"; }
 static unsigned type(void)           { return MP_PLUGIN_VISUAL; }
 

@@ -7,10 +7,16 @@
  *
  * Endpoints :
  *   GET  /            → page télécommande (mobile friendly)
- *   GET  /api/state   → JSON (état, playlist, volume, vitesse, sortie)
+ *   GET  /api/state   → JSON (état, volume, vitesse, sortie, morceau)
+ *   GET  /api/plist?from=N&n=N[&names=1] → JSON (tranche de la playlist)
  *   POST /api/cmd     → corps = play|stop|next|volup|voldown|speedup|
  *                       speeddown|audio|shuffle|playidx=N
  *   GET  /stream      → flux audio WAV (PCM 16 bits stéréo 44,1 kHz)
+ *   POST /login       → {"code":"…"} : ouvre l'accès (cookie)
+ *
+ * Code d'accès facultatif (Settings ▸ Web server…). S'il est défini, tout
+ * exige le cookie posé par /login, ou ?code=… dans l'adresse (lecteurs
+ * audio qui ouvrent /stream).
  */
 
 #include <winsock2.h>
@@ -28,6 +34,7 @@
 
 #include "../src/plugin.h"
 #include "http_util.h"
+#include "../src/json_mini.h"
 
 static const mp_host_api* g_h = NULL;
 static volatile LONG g_running = 0;
@@ -38,31 +45,32 @@ static int    g_n_listens = 0;
 /* Helpers réseau                                                      */
 /* (http_read_request / http_response* / WAV / PCM16 : http_util.h)    */
 /* ------------------------------------------------------------------ */
-static void json_escape(const wchar_t* in, char* out, int out_chars)
+/* Ajoute un nom UTF-16 en chaîne JSON */
+static void json_wide(http_buf* b, const wchar_t* in)
 {
-    char utf8[512];
-    int n = WideCharToMultiByte(CP_UTF8, 0, in, -1, utf8, sizeof(utf8), NULL, NULL);
-    if (n <= 0) { out[0] = 0; return; }
-    int o = 0;
-    for (int i = 0; utf8[i] && o < out_chars - 4; i++) {
-        unsigned char c = (unsigned char)utf8[i];
-        if (c == '"' || c == '\\') { out[o++] = '\\'; out[o++] = (char)c; }
-        else if (c < 0x20) { out[o++] = ' '; }
-        else out[o++] = (char)c;
-    }
-    out[o] = 0;
+    char utf8[2048];
+    if (!in || WideCharToMultiByte(CP_UTF8, 0, in, -1, utf8, sizeof(utf8),
+                                   NULL, NULL) <= 0)
+        utf8[0] = 0;
+    http_buf_json(b, utf8);
 }
 
-static void json_escape_u8(const char* in, char* out, int out_chars)
+static void send_buf(SOCKET s, http_buf* b)
 {
-    int o = 0;
-    for (int i = 0; in[i] && o < out_chars - 4; i++) {
-        unsigned char c = (unsigned char)in[i];
-        if (c == '"' || c == '\\') { out[o++] = '\\'; out[o++] = (char)c; }
-        else if (c < 0x20) { out[o++] = ' '; }
-        else out[o++] = (char)c;
+    if (b->oom) http_response(s, 500, "text/plain", "out of memory");
+    else http_response_len(s, 200, "application/json", b->p, (int)b->len);
+    free(b->p);
+}
+
+/* Valeur entière d'un paramètre de l'adresse (?nom=…&nom=…) */
+static int query_int(const char* query, const char* name, int def)
+{
+    size_t nl = strlen(name);
+    for (const char* p = query; p && *p; p = strchr(p, '&')) {
+        if (*p == '&') p++;
+        if (!strncmp(p, name, nl) && p[nl] == '=') return atoi(p + nl + 1);
     }
-    out[o] = 0;
+    return def;
 }
 
 /* ------------------------------------------------------------------ */
@@ -70,28 +78,14 @@ static void json_escape_u8(const char* in, char* out, int out_chars)
 /* ------------------------------------------------------------------ */
 static void api_state(SOCKET s)
 {
-    char body[11000];
-    char items[8000] = "";
     int n = g_h->plist_count();
     int idx = g_h->plist_index();
-    if (n > 100) n = 100;
+    /* empreinte de la liste : la page ne la recharge que si elle change */
+    unsigned sig = 2166136261u;
     for (int i = 0; i < n; i++) {
-        char name[600];
-        /* titre (métadonnées ID3) si disponible, sinon nom du fichier */
-        const char* title = NULL;
-        if (g_h->get_metadata && g_h->plist_path) {
-            const wchar_t* pw = g_h->plist_path(i);
-            char pu8[MAX_PATH * 3];
-            if (pw &&
-                WideCharToMultiByte(CP_UTF8, 0, pw, -1, pu8, sizeof(pu8),
-                                    NULL, NULL) > 0)
-                title = g_h->get_metadata(pu8, "title");
-        }
-        if (title && title[0]) json_escape_u8(title, name, sizeof(name));
-        else json_escape(g_h->plist_name(i), name, sizeof(name));
-        char tmp[700];
-        snprintf(tmp, sizeof(tmp), "%s\"%s\"", i ? "," : "", name);
-        if (strlen(items) + strlen(tmp) < sizeof(items) - 4) strcat(items, tmp);
+        const wchar_t* w = g_h->plist_name(i);
+        for (; w && *w; w++) sig = (sig ^ *w) * 16777619u;
+        sig = (sig ^ 10u) * 16777619u;
     }
     const char* st = "stopped";
     int ms = g_h->get_state();
@@ -101,36 +95,122 @@ static void api_state(SOCKET s)
     int a = g_h->get_audio_out();
     if (a == 1) ao = "phone";
     else if (a == 2) ao = "both";
-    char name[600], title[512] = "", artist[512] = "", album[512] = "",
-         year[32] = "";
-    if (idx >= 0 && idx < n) json_escape(g_h->plist_name(idx), name, sizeof(name));
-    else name[0] = 0;
-    if (g_h->get_metadata) {
-        const char* fn = g_h->get_file_name();
-        if (fn && fn[0]) {
-            const char* t = g_h->get_metadata(fn, "title");
-            const char* ar = g_h->get_metadata(fn, "artist");
-            const char* al = g_h->get_metadata(fn, "album");
-            const char* yr = g_h->get_metadata(fn, "year");
-            if (t && t[0]) json_escape_u8(t, title, sizeof(title));
-            if (ar && ar[0]) json_escape_u8(ar, artist, sizeof(artist));
-            if (al && al[0]) json_escape_u8(al, album, sizeof(album));
-            if (yr && yr[0]) json_escape_u8(yr, year, sizeof(year));
-        }
-    }
-    int bl = snprintf(body, sizeof(body),
+
+    http_buf b = { 0 };
+    http_buf_printf(&b,
         "{\"state\":\"%s\",\"pos\":%.1f,\"dur\":%.1f,\"idx\":%d,\"count\":%d,"
-        "\"vol\":%.2f,\"speed\":%.2f,"
-        "\"audio\":\"%s\",\"shuffle\":%d,\"dj\":%d,\"name\":\"%s\","
-        "\"title\":\"%s\",\"artist\":\"%s\",\"album\":\"%s\",\"year\":\"%s\",\"items\":[%s]}",
-        st, g_h->get_position(), g_h->get_duration(), idx, n,
+        "\"sig\":%u,\"vol\":%.2f,\"speed\":%.2f,"
+        "\"audio\":\"%s\",\"shuffle\":%d,\"dj\":%d,\"name\":",
+        st, g_h->get_position(), g_h->get_duration(), idx, n, sig,
         g_h->get_volume(), g_h->get_speed(), ao, g_h->get_shuffle(),
-        g_h->get_dj_mode ? g_h->get_dj_mode() : 0,
-        name, title, artist, album, year, items);
-    /* snprintf termine toujours par \0 ; on borne la longueur envoyée */
-    if (bl < 0) bl = 0;
-    if (bl >= (int)sizeof(body)) bl = (int)sizeof(body) - 1;
-    http_response_len(s, 200, "application/json", body, (size_t)bl);
+        g_h->get_dj_mode ? g_h->get_dj_mode() : 0);
+    json_wide(&b, idx >= 0 && idx < n ? g_h->plist_name(idx) : L"");
+    static const char* const fields[] = { "title", "artist", "album", "year" };
+    const char* fn = g_h->get_file_name();
+    for (int i = 0; i < 4; i++) {
+        const char* v = NULL;
+        if (g_h->get_metadata && fn && fn[0])
+            v = g_h->get_metadata(fn, fields[i]);
+        http_buf_printf(&b, ",\"%s\":", fields[i]);
+        http_buf_json(&b, v ? v : "");
+    }
+    http_buf_add(&b, "}", 1);
+    send_buf(s, &b);
+}
+
+/* Tranche de la playlist. names=1 : noms de fichiers seulement (lire les
+ * tags de milliers de fichiers prendrait trop longtemps). */
+static void api_plist(SOCKET s, const char* query)
+{
+    int count = g_h->plist_count();
+    int names = query_int(query, "names", 0);
+    int from = query_int(query, "from", 0);
+    int n = query_int(query, "n", 100);
+    int max = names ? 5000 : 200;
+    if (from < 0) from = 0;
+    if (n < 0) n = 0;
+    if (n > max) n = max;
+    http_buf b = { 0 };
+    http_buf_printf(&b, "{\"count\":%d,\"from\":%d,\"items\":[", count, from);
+    for (int i = 0; i < n && from < count - i; i++) {
+        /* titre (métadonnées ID3) si disponible, sinon nom du fichier */
+        const char* title = NULL;
+        const wchar_t* pw = NULL;
+        char pu8[MAX_PATH * 3];
+        if (!names && g_h->get_metadata && g_h->plist_path)
+            pw = g_h->plist_path(from + i);
+        if (pw && WideCharToMultiByte(CP_UTF8, 0, pw, -1, pu8, sizeof(pu8),
+                                      NULL, NULL) > 0)
+            title = g_h->get_metadata(pu8, "title");
+        if (i) http_buf_add(&b, ",", 1);
+        if (title && title[0]) http_buf_json(&b, title);
+        else json_wide(&b, g_h->plist_name(from + i));
+    }
+    http_buf_add(&b, "]}", 2);
+    send_buf(s, &b);
+}
+
+/* ------------------------------------------------------------------ */
+/* Code d'accès                                                        */
+/* ------------------------------------------------------------------ */
+/* svc_ips("web_code") : un hôte antérieur renvoie "" (pas de code), ce
+ * qui évite de changer la structure mp_host_api. */
+static const char* access_code(void)
+{
+    const char* c = g_h->svc_ips ? g_h->svc_ips("web_code") : "";
+    return c ? c : "";
+}
+
+/* Comparaison en temps constant du début de `got` (borné à `len`) */
+static int code_equal(const char* code, const char* got, size_t len)
+{
+    size_t cl = strlen(code);
+    unsigned diff = (unsigned)(cl ^ len);
+    for (size_t i = 0; i < len; i++)
+        diff |= (unsigned char)got[i] ^ (unsigned char)code[cl ? i % cl : 0];
+    return diff == 0;
+}
+
+/* 1 si la requête porte le bon code (cookie ou ?code=…) */
+static int is_authorized(const char* req, const char* query)
+{
+    const char* code = access_code();
+    if (!code[0]) return 1;
+    char cookies[2048];
+    http_header(req, "Cookie", cookies, sizeof(cookies));
+    for (const char* p = cookies; p && *p; ) {
+        while (*p == ' ' || *p == ';') p++;
+        if (!strncmp(p, "cantus_code=", 12) &&
+            code_equal(code, p + 12, strcspn(p + 12, "; ")))
+            return 1;
+        p = strchr(p, ';');
+    }
+    for (const char* p = query; p && *p; p = strchr(p, '&')) {
+        if (*p == '&') p++;
+        if (!strncmp(p, "code=", 5) &&
+            code_equal(code, p + 5, strcspn(p + 5, "&")))
+            return 1;
+    }
+    return 0;
+}
+
+static void api_login(SOCKET s, const char* body)
+{
+    const char* code = access_code();
+    char got[64];
+    json_string(json_get(body, "code"), got, sizeof(got));
+    if (code[0] && !code_equal(code, got, strlen(got))) {
+        Sleep(500);   /* ralentit les essais en série */
+        http_response(s, 403, "application/json", "{\"ok\":0}");
+        return;
+    }
+    char hdr[512];
+    int hl = snprintf(hdr, sizeof(hdr),
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+        "Set-Cookie: cantus_code=%s; Path=/; Max-Age=31536000; HttpOnly; "
+        "SameSite=Strict\r\n"
+        "Content-Length: 8\r\nConnection: close\r\n\r\n{\"ok\":1}", code);
+    http_send_all(s, hdr, hl);
 }
 
 static void api_cmd(SOCKET s, const char* cmd)
@@ -150,6 +230,25 @@ static void api_cmd(SOCKET s, const char* cmd)
     else if (!strcmp(cmd, "dj") && g_h->dj_toggle) g_h->dj_toggle();
     http_response(s, 200, "text/plain", "ok");
 }
+
+static const char PAGE_LOGIN[] =
+"<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">\n"
+"<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n"
+"<title>Cantus Remote</title>\n"
+"<style>body{background:#0e1116;color:#e8eef4;font-family:system-ui,sans-serif;text-align:center;padding:40px 14px}\n"
+"input,button{font-size:20px;padding:10px;border-radius:10px;border:0;margin:6px}\n"
+"button{background:#2f6fe4;color:#fff}#msg{color:#ff8a7a;min-height:24px}</style></head><body>\n"
+"<h1>Cantus</h1>\n"
+"<form id=\"f\"><p><label for=\"code\">Access code</label></p>\n"
+"<input id=\"code\" type=\"password\" autocomplete=\"current-password\" autofocus><button>OK</button></form>\n"
+"<p id=\"msg\" role=\"alert\"></p>\n"
+"<script>\n"
+"document.getElementById('f').onsubmit=function(e){\n"
+"  e.preventDefault();var m=document.getElementById('msg');m.textContent='';\n"
+"  fetch('/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({code:document.getElementById('code').value})})\n"
+"  .then(function(r){if(r.ok)location.reload();else m.textContent='Wrong code';}).catch(function(){m.textContent='Cantus does not answer';});\n"
+"};\n"
+"</script></body></html>\n";
 
 /* ------------------------------------------------------------------ */
 /* Page web (télécommande)                                             */
@@ -184,6 +283,8 @@ static const char PAGE_HTML[] =
 ".item .n{color:#5c6f84;min-width:26px}\n"
 ".item.cur{background:#2f6fe4;font-weight:600}\n"
 ".item.cur .n{color:#cfe0ff}\n"
+"#more[hidden],#cover[hidden]{display:none}\n"
+"#more{display:block;margin:10px auto;padding:10px 18px;border:0;border-radius:10px;background:#232b38;color:#fff;font-size:14px}\n"
 "</style>\n"
 "</head>\n"
 "<body>\n"
@@ -217,6 +318,7 @@ static const char PAGE_HTML[] =
 "</div>\n"
 "<audio id=\"aud\" preload=\"none\" hidden></audio>\n"
 "<div id=\"plist\"></div>\n"
+"<button id=\"more\" hidden>Show more</button>\n"
 "<script>\n"
 "var $=function(id){return document.getElementById(id)};\n"
 "var ICON_PLAY='<svg viewBox=\"0 0 24 24\"><path d=\"M8 5v14l11-7z\"/></svg>';\n"
@@ -244,9 +346,33 @@ static const char PAGE_HTML[] =
 "$('bSpDn').onclick=function(){cmd('speeddown')};\n"
 "$('bAud').onclick=function(){cmd('audio')};\n"
 "$('bShuf').onclick=function(){cmd('shuffle')};\n"
+"$('cover').onload=function(){this.hidden=false};\n"
 "function plClick(i){cmd('playidx='+i);}\n"
+"/* playlist : chargée par tranches de 100, relue si elle change */\n"
+"var plSig=null,plCount=0,plIdx=-1,plBusy=false,song=null;\n"
+"function plMark(){\n"
+"  var l=$('plist').children;\n"
+"  for(var i=0;i<l.length;i++){l[i].className='item'+(i===plIdx?' cur':'');}\n"
+"}\n"
+"function plLoad(){\n"
+"  if(plBusy)return;\n"
+"  plBusy=true;var sig=plSig;\n"
+"  fetch('/api/plist?n=100&from='+$('plist').children.length).then(function(r){return r.json()}).then(function(p){\n"
+"    plBusy=false;\n"
+"    if(sig!==plSig){plLoad();return;}\n"
+"    p.items.forEach(function(t){\n"
+"      var i=$('plist').children.length,d=document.createElement('div'),a=document.createElement('span'),b=document.createElement('span');\n"
+"      a.className='n';a.textContent=i+1;b.textContent=t;\n"
+"      d.appendChild(a);d.appendChild(b);d.onclick=function(){plClick(i)};\n"
+"      $('plist').appendChild(d);\n"
+"    });\n"
+"    $('more').hidden=!p.items.length||$('plist').children.length>=p.count;\n"
+"    plMark();\n"
+"  }).catch(function(){plBusy=false;plSig=null;});\n"
+"}\n"
+"$('more').onclick=plLoad;\n"
 "function tick(){\n"
-"  fetch('/api/state').then(function(r){return r.json()}).then(function(s){\n"
+"  fetch('/api/state').then(function(r){if(r.status===401)location.reload();return r.json()}).then(function(s){\n"
 "    if(s.dj){window.location='/dj';return;}\n"
 "    document.body.dataset.playing=s.state==='playing'?'1':'0';\n"
 "    document.body.dataset.audio=s.audio;\n"
@@ -258,13 +384,11 @@ static const char PAGE_HTML[] =
 "    $('malbum').textContent=s.album?('Album: '+s.album):'';\n"
 "    $('myear').textContent=s.year?('Year: '+s.year):'';\n"
 "    var cv=$('cover');\n"
-"    if(s.name){cv.hidden=false;cv.src='/cover?t='+Date.now();}\n"
-"    else{cv.hidden=true;}\n"
-"    var h='';\n"
-"    for(var i=0;i<s.items.length;i++){\n"
-"      h+='<div class=\"item'+(i===s.idx?' cur':'')+'\" onclick=\"plClick('+i+')\"><span class=\"n\">'+(i+1)+'</span><span>'+s.items[i]+'</span></div>';\n"
-"    }\n"
-"    $('plist').innerHTML=h;\n"
+"    var now=s.name+'|'+s.title+'|'+s.idx;\n"
+"    if(now!==song){song=now;cv.hidden=true;if(s.name)cv.src='/cover?t='+Date.now();}\n"
+"    plIdx=s.idx;\n"
+"    if(s.sig!==plSig){plSig=s.sig;$('plist').textContent='';$('more').hidden=true;plLoad();}\n"
+"    else plMark();\n"
 "  }).catch(function(){});\n"
 "}\n"
 "setInterval(tick,1000);tick();\n"
@@ -525,10 +649,8 @@ static const char PAGE_DJ[] =
 "$('sB').onclick=function(){aB.pause();aB.removeAttribute('src');};\n"
 "function xf(){var x=parseInt($('xf').value,10);chA.gxf.gain.value=(100-x)/100;chB.gxf.gain.value=x/100;$('lA').textContent=(100-x)+'%';$('lB').textContent=x+'%';}\n"
 "$('xf').oninput=xf;xf();\n"
-"fetch('/api/state').then(function(r){return r.json()}).then(function(s){\n"
-"  var h='';\n"
-"  for(var i=0;i<s.items.length;i++){h+='<option value=\"'+i+'\">'+s.items[i]+'</option>';}\n"
-"  $('selA').innerHTML=h;$('selB').innerHTML=h;\n"
+"fetch('/api/plist?names=1&n=5000').then(function(r){return r.json()}).then(function(p){\n"
+"  ['selA','selB'].forEach(function(id){p.items.forEach(function(t,i){$(id).add(new Option(t,i))})});\n"
 "}).catch(function(){});\n"
 "</script></body></html>\n";
 
@@ -627,16 +749,36 @@ static void dispatch(SOCKET c)
             return;
         }
     }
+    /* sépare l'adresse de ses paramètres (/cover?t=…) */
+    const char* query = "";
+    char* qm = strchr(path, '?');
+    if (qm) { *qm = 0; query = qm + 1; }
+    const char* body = strstr(req, "\r\n\r\n");
+    body = body ? body + 4 : req + rn;
+
+    if (!strcmp(path, "/login") && !strcmp(method, "POST")) {
+        api_login(c, body);
+        closesocket(c);
+        return;
+    }
+    if (!is_authorized(req, query)) {
+        if (!strcmp(path, "/") || !strcmp(path, "/dj"))
+            http_response(c, 200, "text/html; charset=utf-8", PAGE_LOGIN);
+        else
+            http_response(c, 401, "text/plain", "access code required");
+        closesocket(c);
+        return;
+    }
     if (!strcmp(path, "/")) {
         http_response(c, 200, "text/html; charset=utf-8", PAGE_HTML);
         closesocket(c);
     } else if (!strcmp(path, "/api/state")) {
         api_state(c);
         closesocket(c);
-    } else if (!strcmp(path, "/api/cmd")) {
-        const char* body = strstr(req, "\r\n\r\n");
-        if (body) body += 4;
-        else body = req + rn;
+    } else if (!strcmp(path, "/api/plist")) {
+        api_plist(c, query);
+        closesocket(c);
+    } else if (!strcmp(path, "/api/cmd") && !strcmp(method, "POST")) {
         api_cmd(c, body);
         closesocket(c);
     } else if (!strcmp(path, "/dj")) {
@@ -645,10 +787,9 @@ static void dispatch(SOCKET c)
     } else if (!strncmp(path, "/dj/streamA", 11) ||
                !strncmp(path, "/dj/streamB", 11)) {
         /* table de mixage : platine A ou B.
-         * path = "/dj/streamA?idx=…" → le deck est à path[10] */
+         * "/dj/streamA?idx=…" → le deck est à path[10] */
         int deck = path[10] == 'A' ? 0 : 1;
-        const char* q = strchr(path, '=');
-        int idx = q ? atoi(q + 1) : -1;
+        int idx = query_int(query, "idx", -1);
         if (idx >= 0 && idx < g_h->plist_count()) {
             const wchar_t* pw = g_h->plist_path(idx);
             char pu8[MAX_PATH * 3];

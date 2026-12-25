@@ -60,7 +60,14 @@ static void hsv2rgb(double h, double s, double v,
 
 /* ------------------------------------------------------------------ */
 static const char* pl_name(void) { return "Fractale"; }
-static const char* pl_version(void) { return "2026.08.034-c1.002"; }
+static const char* pl_version(void)
+{
+#ifdef MP_BUILD_VERSION
+    return MP_BUILD_VERSION;
+#else
+    return "1.0";
+#endif
+}
 static const char* pl_description(void)
 { return "Mandelbrot / Julia fractal zooming on the beat of the music"; }
 static unsigned pl_type(void) { return MP_PLUGIN_VISUAL; }

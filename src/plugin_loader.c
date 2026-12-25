@@ -5,6 +5,7 @@
  * le menu Plugins > Recharger. Chemins en UTF-16, logs en UTF-8.
  */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "plugin_loader.h"
@@ -14,7 +15,6 @@
 static mp_plugin g_plugins[MP_MAX_PLUGINS];
 static int g_count = 0;
 static const mp_host_api* g_host = NULL;
-static wchar_t g_dir[MAX_PATH] = { 0 };   /* dossier plugins (scan) */
 
 /* convertit un nom UTF-16 en UTF-8 pour le journal */
 static void name_to_utf8(const wchar_t* in, char* out, int out_bytes)
@@ -65,26 +65,33 @@ static void cfg_set(const char* key, int on)
 {
     wchar_t path[MAX_PATH];
     cfg_path(path, MAX_PATH);
-    char lines[32][512];
-    int n = 0;
-    FILE* f = _wfopen(path, L"r");
+    /* fichier relu en entier : aucune ligne ne doit être perdue */
+    char* old = NULL;
+    FILE* f = _wfopen(path, L"rb");
     if (f) {
-        while (fgets(lines[n], 512, f) && n < 31) n++;
+        fseek(f, 0, SEEK_END);
+        long sz = ftell(f);
+        rewind(f);
+        old = (char*)calloc(1, (size_t)(sz > 0 ? sz : 0) + 1);
+        size_t rd = old && sz > 0 ? fread(old, 1, (size_t)sz, f) : 0;
         fclose(f);
+        if (!old || (long)rd != sz) { free(old); return; }
     }
     FILE* out = _wfopen(path, L"w");
-    if (!out) return;
+    if (!out) { free(old); return; }
     int written = 0;
-    for (int i = 0; i < n; i++) {
+    for (char* line = old ? strtok(old, "\r\n") : NULL; line;
+         line = strtok(NULL, "\r\n")) {
         char k[256];
         int val;
-        if (sscanf(lines[i], "%255[^=]=%d", k, &val) == 2 && !strcmp(k, key)) {
-            fprintf(out, "%s=%d\n", key, on ? 1 : 0);
+        if (sscanf(line, "%255[^=]=%d", k, &val) == 2 && !strcmp(k, key)) {
+            if (!written) fprintf(out, "%s=%d\n", key, on ? 1 : 0);
             written = 1;
         } else {
-            fputs(lines[i], out);
+            fprintf(out, "%s\n", line);
         }
     }
+    free(old);
     if (!written) fprintf(out, "%s=%d\n", key, on ? 1 : 0);
     fclose(out);
 }
@@ -239,10 +246,22 @@ static void scan_dir(const wchar_t* dir, const mp_host_api* host,
                      int net_services)
 {
     wchar_t pattern[MAX_PATH];
-    swprintf(pattern, MAX_PATH, L"%ls\\*.dll", dir);
-
     WIN32_FIND_DATAW fd;
+
+    /* DLL mises de côté par la dernière mise à jour */
+    swprintf(pattern, MAX_PATH, L"%ls\\*.dll.old", dir);
     HANDLE h = FindFirstFileW(pattern, &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            wchar_t old[MAX_PATH * 2];
+            swprintf(old, MAX_PATH * 2, L"%ls\\%ls", dir, fd.cFileName);
+            DeleteFileW(old);
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+
+    swprintf(pattern, MAX_PATH, L"%ls\\*.dll", dir);
+    h = FindFirstFileW(pattern, &fd);
     if (h == INVALID_HANDLE_VALUE) {
         if (host && host->log) host->log("No plugin found (plugins/ folder empty or missing)");
         return;
@@ -261,8 +280,6 @@ void mp_plugins_scan(const wchar_t* dir, const wchar_t* skins_dir,
     for (int i = 0; i < g_count; i++) unload(&g_plugins[i]);
     g_count = 0;
     g_host = host;
-    wcsncpy(g_dir, dir, MAX_PATH - 1);
-    g_dir[MAX_PATH - 1] = 0;
 
     scan_dir(dir, host, net_services);         /* plugins/ */
     if (skins_dir && skins_dir[0])
@@ -341,11 +358,14 @@ const char* mp_plugins_get_title(const char* path)
 /* Chaque plugin a une version "core.NNN" (ex. 2026.08.034-c1.002) :   */
 /* seul le plugin (la DLL) est téléchargé, pas le programme.           */
 /* ------------------------------------------------------------------ */
-#include <wininet.h>
 #include <shlobj.h>
+#include "http_fetch.h"
+#include "json_mini.h"
 
+#ifndef PLUGIN_MANIFEST_URL   /* remplaçable par les tests */
 #define PLUGIN_MANIFEST_URL \
     L"https://raw.githubusercontent.com/LostInTheBugs/Cantus/master/repo/plugins.json"
+#endif
 
 /* Canal pre-release ? (lecture locale de upd.txt : le moteur ne linke
  * pas repo.c/update.c) */
@@ -376,125 +396,73 @@ static const wchar_t* plugin_manifest_url(void)
     return PLUGIN_MANIFEST_URL;
 }
 
-static int json_str(const char* json, const char* key, char* out, int max)
+/* 1 si la version `b` ("AAAA.MM.NNN[-cX]") est plus récente que `a`.
+ * Une version locale en avance n'est jamais remplacée. */
+static int version_newer(const char* a, const char* b)
 {
-    char pat[64];
-    _snprintf(pat, sizeof(pat), "\"%s\"", key);
-    const char* p = strstr(json, pat);
-    if (!p) return -1;
-    p = strchr(p, ':');
-    if (!p) return -1;
-    p++;
-    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
-    if (*p != '"') return -1;
-    p++;
-    int o = 0;
-    while (*p && *p != '"' && o < max - 1) out[o++] = *p++;
-    out[o] = 0;
+    int x[4] = { 0 }, y[4] = { 0 };
+    if (sscanf(a, "%d.%d.%d-c%d", &x[0], &x[1], &x[2], &x[3]) < 3 ||
+        sscanf(b, "%d.%d.%d-c%d", &y[0], &y[1], &y[2], &y[3]) < 3)
+        return 0;
+    for (int i = 0; i < 4; i++)
+        if (x[i] != y[i]) return y[i] > x[i];
     return 0;
 }
 
-static int http_download(const wchar_t* url, const wchar_t* out_path)
+/* Plugin chargé correspondant à une entrée du manifeste : "bin/skins/x.dll"
+ * désigne …\\skins\\x.dll. NULL si ce plugin n'est pas installé. */
+static const mp_plugin* find_by_file(const char* file)
 {
-    HINTERNET inet = InternetOpenW(L"Cantus-Plugins/1.0",
-                                   INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
-    if (!inet) return -1;
-    DWORD to = 15000;
-    InternetSetOptionW(inet, INTERNET_OPTION_CONNECT_TIMEOUT, &to, sizeof(to));
-    InternetSetOptionW(inet, INTERNET_OPTION_RECEIVE_TIMEOUT, &to, sizeof(to));
-    HINTERNET uh = InternetOpenUrlW(inet, url, NULL, 0,
-                                    INTERNET_FLAG_RELOAD |
-                                    INTERNET_FLAG_NO_CACHE_WRITE, 0);
-    int rc = -1;
-    if (uh) {
-        HANDLE out = CreateFileW(out_path, GENERIC_WRITE, 0, NULL,
-                                 CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-        if (out != INVALID_HANDLE_VALUE) {
-            char buf[16384];
-            DWORD got = 0;
-            rc = 0;
-            while (InternetReadFile(uh, buf, sizeof(buf), &got) && got > 0) {
-                DWORD wr = 0;
-                WriteFile(out, buf, got, &wr, NULL);
-            }
-            CloseHandle(out);
-        }
-        InternetCloseHandle(uh);
+    wchar_t rel[256];
+    if (!MultiByteToWideChar(CP_UTF8, 0, file, -1, rel, 256)) return NULL;
+    for (wchar_t* c = rel; *c; c++) if (*c == L'/') *c = L'\\';
+    const wchar_t* tail = wcsncmp(rel, L"bin\\", 4) ? rel : rel + 3;
+    size_t tl = wcslen(tail);
+    for (int i = 0; i < g_count; i++) {
+        size_t pl = wcslen(g_plugins[i].path);
+        if (g_plugins[i].api && pl > tl &&
+            !_wcsicmp(g_plugins[i].path + pl - tl, tail))
+            return &g_plugins[i];
     }
-    InternetCloseHandle(inet);
-    return rc;
+    return NULL;
 }
 
 int mp_plugins_check_updates(void)
 {
-    if (!g_dir[0]) return 0;
+    char* json = NULL;
+    size_t len = 0;
     int updated = 0;
-    HINTERNET inet = InternetOpenW(L"Cantus-Plugins/1.0",
-                                   INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
-    if (!inet) return 0;
-    DWORD to = 15000;
-    InternetSetOptionW(inet, INTERNET_OPTION_CONNECT_TIMEOUT, &to, sizeof(to));
-    InternetSetOptionW(inet, INTERNET_OPTION_RECEIVE_TIMEOUT, &to, sizeof(to));
-    HINTERNET uh = InternetOpenUrlW(inet, plugin_manifest_url(), NULL, 0,
-                                    INTERNET_FLAG_RELOAD |
-                                    INTERNET_FLAG_NO_CACHE_WRITE, 0);
-    if (uh) {
-        char buf[32768];
-        int n = 0;
-        DWORD got = 0;
-        while (n < (int)sizeof(buf) - 1 &&
-               InternetReadFile(uh, buf + n,
-                                (DWORD)(sizeof(buf) - 1 - n), &got) && got > 0)
-            n += (int)got;
-        buf[n] = 0;
-        InternetCloseHandle(uh);
-        if (n > 0) {
-            const char* p = buf;
-            while ((p = strstr(p, "\"file\"")) != NULL) {
-                const char* end = strchr(p, '}');
-                if (!end) break;
-                int len = (int)(end - p + 1);
-                if (len > 2048) len = 2048;
-                char ent[2049];
-                memcpy(ent, p, (size_t)len);
-                ent[len] = 0;
-                char file[128] = "", ver[128] = "", url[768] = "";
-                json_str(ent, "file", file, sizeof(file));
-                json_str(ent, "version", ver, sizeof(ver));
-                json_str(ent, "url", url, sizeof(url));
-                if (file[0] && ver[0] && url[0]) {
-                    /* version locale du plugin (DLL chargée) */
-                    const char* local_ver = NULL;
-                    wchar_t file_w[160];
-                    MultiByteToWideChar(CP_UTF8, 0, file, -1, file_w, 160);
-                    for (int i = 0; i < g_count && !local_ver; i++) {
-                        const wchar_t* base =
-                            wcsrchr(g_plugins[i].path, L'\\');
-                        base = base ? base + 1 : g_plugins[i].path;
-                        if (!_wcsicmp(base, file_w) && g_plugins[i].api)
-                            local_ver = g_plugins[i].api->version();
-                    }
-                    if (local_ver && strcmp(local_ver, ver) != 0) {
-                        wchar_t wurl[800];
-                        MultiByteToWideChar(CP_UTF8, 0, url, -1, wurl, 800);
-                        wchar_t out_path[MAX_PATH];
-                        _snwprintf(out_path, MAX_PATH, L"%s\\%hs",
-                                   g_dir, file);
-                        if (http_download(wurl, out_path) == 0) {
-                            char msg[256];
-                            _snprintf(msg, sizeof(msg),
-                                      "Plugin updated: %s -> %s (restart to load)",
-                                      file, ver);
-                            if (g_host && g_host->log) g_host->log(msg);
-                            updated++;
-                        }
-                    }
-                }
-                p = end + 1;
-            }
-        }
+    if (http_fetch(plugin_manifest_url(), 15000, &json, &len) != 0) return 0;
+    for (const char* e = json_first(json_get(json, "plugins")); e;
+         e = json_next(e)) {
+        char file[256], ver[64], url[768];
+        json_string(json_get(e, "file"), file, sizeof(file));
+        json_string(json_get(e, "version"), ver, sizeof(ver));
+        json_string(json_get(e, "url"), url, sizeof(url));
+        const mp_plugin* p = file[0] && url[0] ? find_by_file(file) : NULL;
+        if (!p || !p->api->version || !version_newer(p->api->version(), ver))
+            continue;
+        wchar_t wurl[800], dest[MAX_PATH];
+        wcscpy(dest, p->path);
+        MultiByteToWideChar(CP_UTF8, 0, url, -1, wurl, 800);
+        char* dll = NULL;
+        size_t dl = 0;
+        int ok = http_fetch(wurl, 15000, &dll, &dl) == 0 && dl > 1024 &&
+                 dll[0] == 'M' && dll[1] == 'Z';
+        /* même fichier sous un numéro mal tenu : rien à installer */
+        int same = ok && file_same(dest, dll, dl);
+        if (ok && !same) ok = file_install(dest, dll, dl, 1) == 0;
+        free(dll);
+        if (same) continue;
+        char msg[512];
+        _snprintf(msg, sizeof(msg), ok
+                      ? "Plugin updated: %s -> %s (restart to load)"
+                      : "Plugin update failed: %s -> %s", file, ver);
+        msg[sizeof(msg) - 1] = 0;
+        if (g_host && g_host->log) g_host->log(msg);
+        updated += ok;
     }
-    InternetCloseHandle(inet);
+    free(json);
     return updated;
 }
 

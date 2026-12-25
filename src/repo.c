@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "http_fetch.h"
 #include "repo.h"
 
 /* ------------------------------------------------------------------ */
@@ -91,45 +92,6 @@ void repo_list_save(const wchar_t urls[][512], int n)
 }
 
 /* ------------------------------------------------------------------ */
-/* HTTP helpers (WinINet, direct connection)                           */
-/* ------------------------------------------------------------------ */
-static HINTERNET g_rep_inet = NULL;
-
-static int repo_http_get(const wchar_t* url, char** out_body, int* out_len)
-{
-    if (!g_rep_inet)
-        g_rep_inet = InternetOpenW(L"Cantus", INTERNET_OPEN_TYPE_DIRECT,
-                                   NULL, NULL, 0);
-    if (!g_rep_inet) return -1;
-
-    HINTERNET uh = InternetOpenUrlW(g_rep_inet, url, NULL, 0,
-                                    INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE, 0);
-    if (!uh) return -1;
-
-    char buf[4096];
-    int cap = 8192, len = 0;
-    char* body = (char*)malloc(cap);
-    if (!body) { InternetCloseHandle(uh); return -1; }
-    for (;;) {
-        DWORD got = 0;
-        if (!InternetReadFile(uh, buf, sizeof(buf), &got) || got == 0) break;
-        if (len + (int)got + 1 > cap) {
-            cap = (len + (int)got + 1) * 2;
-            char* nb = (char*)realloc(body, cap);
-            if (!nb) { free(body); InternetCloseHandle(uh); return -1; }
-            body = nb;
-        }
-        memcpy(body + len, buf, got);
-        len += (int)got;
-    }
-    InternetCloseHandle(uh);
-    body[len] = 0;
-    *out_body = body;
-    *out_len = len;
-    return 0;
-}
-
-/* ------------------------------------------------------------------ */
 /* Minimal JSON parsing (same style as the engine's core_http)         */
 /* ------------------------------------------------------------------ */
 static const char* json_find(const char* body, const char* key)
@@ -175,8 +137,8 @@ int repo_fetch(const wchar_t* json_url, repo_plugin** out, int* out_n)
     *out = NULL;
     *out_n = 0;
     char* body = NULL;
-    int len = 0;
-    if (repo_http_get(json_url, &body, &len) != 0)
+    size_t len = 0;
+    if (http_fetch(json_url, 15000, &body, &len) != 0)
         return -1;
     if (len < 16) { free(body); return -2; }
 
@@ -216,6 +178,30 @@ void repo_free(repo_plugin* list, int n)
     free(list);
 }
 
+/* Dossier de l'exe et chemin local d'un fichier du repository :
+ * <exedir>\\ + chemin sans le préfixe "bin/" (dest : MAX_PATH * 2) */
+static void repo_local_path(const repo_plugin* p, wchar_t* exe, wchar_t* dest)
+{
+    wchar_t file_w[256];
+    MultiByteToWideChar(CP_UTF8, 0, p->file, -1, file_w, 256);
+    for (wchar_t* c = file_w; *c; c++) if (*c == L'/') *c = L'\\';
+    GetModuleFileNameW(NULL, exe, MAX_PATH);
+    wchar_t* slash = wcsrchr(exe, L'\\');
+    if (slash) *slash = 0;
+    const wchar_t* rel = wcsncmp(file_w, L"bin\\", 4) ? file_w : file_w + 4;
+    swprintf(dest, MAX_PATH * 2, L"%ls\\%ls", exe, rel);
+}
+
+int repo_is_installed(const repo_plugin* p)
+{
+    wchar_t exe[MAX_PATH], dest[MAX_PATH * 2];
+    repo_local_path(p, exe, dest);
+    /* runtime : l'archive est extraite puis supprimée */
+    if (!strcmp(p->type, "runtime"))
+        swprintf(dest, MAX_PATH * 2, L"%ls\\avcodec-63.dll", exe);
+    return GetFileAttributesW(dest) != INVALID_FILE_ATTRIBUTES;
+}
+
 int repo_download(const wchar_t* base, const repo_plugin* p)
 {
     /* URL : base + "/" + file (ex: .../repo/bin/skins/x.dll) */
@@ -225,8 +211,8 @@ int repo_download(const wchar_t* base, const repo_plugin* p)
     swprintf(url, 1024, L"%ls/%ls", base, file_w);
 
     char* body = NULL;
-    int len = 0;
-    if (repo_http_get(url, &body, &len) != 0) return -1;
+    size_t len = 0;
+    if (http_fetch(url, 60000, &body, &len) != 0) return -1;
     if (len == 0) { free(body); return -1; }
 
     /* les DLL/EXE doivent être de vraies images (magic MZ) : un 404
@@ -238,18 +224,8 @@ int repo_download(const wchar_t* base, const repo_plugin* p)
         return -1;
     }
 
-    /* destination : <exedir>\ + chemin sans le préfixe "bin/" */
-    wchar_t exe[MAX_PATH];
-    GetModuleFileNameW(NULL, exe, MAX_PATH);
-    wchar_t* slash = wcsrchr(exe, L'\\');
-    if (slash) *slash = 0;
-
-    const wchar_t* rel = file_w;
-    if (wcsncmp(rel, L"bin/", 4) == 0) rel += 4;
-    if (wcsncmp(rel, L"bin\\", 4) == 0) rel += 4;
-
-    wchar_t dest[MAX_PATH * 2];
-    swprintf(dest, MAX_PATH * 2, L"%ls\\%ls", exe, rel);
+    wchar_t exe[MAX_PATH], dest[MAX_PATH * 2];
+    repo_local_path(p, exe, dest);
     /* sous-dossier éventuel (skins/…) */
     wchar_t* last = wcsrchr(dest, L'\\');
     if (last) {
@@ -258,24 +234,11 @@ int repo_download(const wchar_t* base, const repo_plugin* p)
         *last = L'\\';
     }
 
-    HANDLE f = CreateFileW(dest, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
-                           FILE_ATTRIBUTE_NORMAL, NULL);
-    if (f == INVALID_HANDLE_VALUE) {
-        /* le fichier existant peut être verrouillé (plugin chargé par
-         * le moteur) : on tente de le retirer puis on réessaie */
-        DeleteFileW(dest);
-        f = CreateFileW(dest, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
-                        FILE_ATTRIBUTE_NORMAL, NULL);
-    }
-    if (f == INVALID_HANDLE_VALUE) {
-        free(body);
-        return -1;
-    }
-    DWORD written = 0;
-    BOOL ok = WriteFile(f, body, (DWORD)len, &written, NULL);
-    CloseHandle(f);
+    /* échoue si le fichier est verrouillé (plugin chargé par le moteur) :
+     * l'appelant propose alors d'arrêter le moteur */
+    int rc = file_install(dest, body, len, 0);
     free(body);
-    if (!(ok && (int)written == len)) return -1;
+    if (rc != 0) return -1;
 
     /* les archives .zip (runtime : FFmpeg) sont extraites dans le
      * dossier de l'exe (tar.exe natif) puis supprimées */

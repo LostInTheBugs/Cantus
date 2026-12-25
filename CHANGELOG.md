@@ -17,10 +17,32 @@ All notable changes to Cantus are documented in this file.
 - **Podcasts ▸ Refresh** button works again.
 - **Playlist window**: refreshed even when the new list has the same length.
 - **A playlist with only unreadable files** no longer loops forever.
+- **Web remote**: the whole playlist is available (it stopped at 100 tracks),
+  titles are always displayed as plain text, and the cover shows up.
+- **Program updates**: the archive is installed only if its size and SHA-256
+  match the ones published by GitHub.
+- **Plugin updates**: only installed plugins are updated, the background check
+  works again, and a newer local version is never replaced.
+- **REST port**: the interface follows the port set in Settings ▸ Network….
+- **Deleting an engine plugin** from Settings ▸ Plugins… works again.
+- **Long transcriptions** are no longer cut, get more time according to the
+  length of the audio, and the progress bar moves.
+- **DLNA/UPnP**: discovery answers go to the device that asked, titles with
+  special characters no longer break the list, and long lists are paginated.
+- **Plugin settings** are no longer lost beyond 31 lines.
+- **Podcast episodes** are no longer limited to 1024 across all feeds
+  (4096 per feed).
 
 ### Changed
 - `/api/config` requires `Content-Type: application/json`, like `/api/cmd`,
   and reads the JSON body documented in API.md.
+- The transcription service (port 8083) no longer answers other web sites.
+
+### Added
+- **Access code for the web remote** (Settings ▸ Web server…), off by default.
+- **Update window**: release notes of every version since the installed one.
+- **Update check interval**: at startup only, every hour (default), every
+  6 hours or every day. "Later" silences a version until the next start.
 
 ### Tests
 - `make test-engine` checks all of the above through the engine API, also in

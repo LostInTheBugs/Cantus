@@ -54,6 +54,10 @@ typedef struct repo_plugin {
 int  repo_fetch(const wchar_t* json_url, repo_plugin** out, int* out_n);
 void repo_free(repo_plugin* list, int n);
 
+/* 1 if the file of this entry is already present locally: updates only
+ * touch what the user installed. */
+int  repo_is_installed(const repo_plugin* p);
+
 /* Downloads one plugin file into the local plugins/skins folder.
  * base: repository base URL (same one used to build json_url).
  * Returns 0 on success, -1 on failure. */

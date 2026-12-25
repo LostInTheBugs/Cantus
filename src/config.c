@@ -62,6 +62,7 @@ void config_load(void)
     g_cfg.web_port = 0;
     g_cfg.web_audio = 0;
     g_cfg.web_ips[0] = 0;
+    g_cfg.web_code[0] = 0;
     g_cfg.shuffle = 0;
     g_cfg.fs_screens = 0;
     g_cfg.fs_mode1 = g_cfg.fs_mode2 = g_cfg.fs_mode3 = 0;
@@ -90,6 +91,7 @@ void config_load(void)
                 else if (!strcmp(key, "web_audio")) g_cfg.web_audio = atoi(val);
                 else if (!strcmp(key, "web_ips"))
                     _snprintf(g_cfg.web_ips, sizeof(g_cfg.web_ips), "%s", val);
+                else if (!strcmp(key, "web_code")) config_set_web_code(val);
                 else if (!strcmp(key, "shuffle")) g_cfg.shuffle = atoi(val);
                 else if (!strcmp(key, "fs_screens")) g_cfg.fs_screens = atoi(val);
                 else if (!strcmp(key, "fs_mode1")) g_cfg.fs_mode1 = atoi(val);
@@ -145,6 +147,16 @@ void config_load(void)
     }
 }
 
+void config_set_web_code(const char* code)
+{
+    size_t n = 0;
+    for (; *code && n < sizeof(g_cfg.web_code) - 1; code++)
+        if ((*code >= '0' && *code <= '9') || (*code >= 'A' && *code <= 'Z') ||
+            (*code >= 'a' && *code <= 'z'))
+            g_cfg.web_code[n++] = *code;
+    g_cfg.web_code[n] = 0;
+}
+
 void config_save(void)
 {
     wchar_t path[MAX_PATH];
@@ -160,6 +172,7 @@ void config_save(void)
     fprintf(f, "web_port: %d\n", g_cfg.web_port);
     fprintf(f, "web_audio: %d\n", g_cfg.web_audio);
     fprintf(f, "web_ips: %s\n", g_cfg.web_ips);
+    fprintf(f, "web_code: %s\n", g_cfg.web_code);
     fprintf(f, "shuffle: %d\n", g_cfg.shuffle);
     fprintf(f, "fs_screens: %d\n", g_cfg.fs_screens);
     fprintf(f, "fs_mode1: %d\n", g_cfg.fs_mode1);
