@@ -146,7 +146,7 @@ setup: dirs
 	@test -f vendor/ffmpeg/bin/avcodec-63.dll || (echo "==> FFmpeg n9.1 win64-lgpl-shared (BtbN)"; \
 	 mkdir -p vendor/ffmpeg && rm -rf /tmp/ff && \
 	 curl -fL --retry 3 -o /tmp/ffmpeg.zip $(FFMPEG_URL) && \
-	 echo "$(FFMPEG_SHA256)  /tmp/ffmpeg.zip" | sha256sum -c - && \
+	 echo "$(FFMPEG_SHA256)  /tmp/ffmpeg.zip" | shasum -a 256 -c - && \
 	 unzip -q /tmp/ffmpeg.zip -d /tmp/ff && \
 	 cp -r /tmp/ff/ffmpeg-*/bin /tmp/ff/ffmpeg-*/lib /tmp/ff/ffmpeg-*/include vendor/ffmpeg/ && \
 	 cp /tmp/ff/ffmpeg-*/LICENSE.txt vendor/ffmpeg/ && \

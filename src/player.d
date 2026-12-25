@@ -19,6 +19,7 @@ src/player.o: src/player.c vendor/miniaudio.h \
  vendor/ffmpeg/include/libavutil/pixfmt.h \
  vendor/ffmpeg/include/libavcodec/codec_id.h \
  vendor/ffmpeg/include/libavutil/samplefmt.h \
+ vendor/ffmpeg/include/libavcodec/version_major.h \
  vendor/ffmpeg/include/libavcodec/defs.h \
  vendor/ffmpeg/include/libavcodec/packet.h \
  vendor/ffmpeg/include/libavutil/attributes.h \
@@ -45,7 +46,6 @@ src/player.o: src/player.c vendor/miniaudio.h \
  vendor/ffmpeg/include/libavcodec/codec_id.h \
  vendor/ffmpeg/include/libavcodec/avcodec.h \
  vendor/ffmpeg/include/libavcodec/codec.h \
- vendor/ffmpeg/include/libavcodec/version_major.h \
  vendor/ffmpeg/include/libavcodec/version.h \
  vendor/ffmpeg/include/libavcodec/codec_desc.h \
  vendor/ffmpeg/include/libavcodec/codec_par.h \
@@ -75,6 +75,7 @@ vendor/ffmpeg/include/libavutil/rational.h:
 vendor/ffmpeg/include/libavutil/pixfmt.h:
 vendor/ffmpeg/include/libavcodec/codec_id.h:
 vendor/ffmpeg/include/libavutil/samplefmt.h:
+vendor/ffmpeg/include/libavcodec/version_major.h:
 vendor/ffmpeg/include/libavcodec/defs.h:
 vendor/ffmpeg/include/libavcodec/packet.h:
 vendor/ffmpeg/include/libavutil/attributes.h:
@@ -101,7 +102,6 @@ vendor/ffmpeg/include/libavutil/frame.h:
 vendor/ffmpeg/include/libavcodec/codec_id.h:
 vendor/ffmpeg/include/libavcodec/avcodec.h:
 vendor/ffmpeg/include/libavcodec/codec.h:
-vendor/ffmpeg/include/libavcodec/version_major.h:
 vendor/ffmpeg/include/libavcodec/version.h:
 vendor/ffmpeg/include/libavcodec/codec_desc.h:
 vendor/ffmpeg/include/libavcodec/codec_par.h:
