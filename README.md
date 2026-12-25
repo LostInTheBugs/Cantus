@@ -56,18 +56,14 @@ cross-compiled from Linux with MinGW-w64.
 Ubuntu prerequisites:
 
 ```bash
-sudo apt install gcc-mingw-w64-x86-64 wine64 ffmpeg zip
+sudo apt install gcc-mingw-w64-x86-64 wine64 ffmpeg zip unzip curl
 ```
 
 Vendor dependencies (not stored in the repo — see `.gitignore`):
 
 ```bash
-mkdir -p vendor/ffmpeg
-# miniaudio (single header)
-curl -L -o vendor/miniaudio.h \
-  https://raw.githubusercontent.com/mackron/miniaudio/v0.11.25/miniaudio.h
-# FFmpeg win64 shared build (BtbN) — extract into vendor/ffmpeg/
-# https://github.com/BtbN/FFmpeg-Builds/releases (win64-lgpl-shared)
+make setup    # downloads miniaudio and a pinned FFmpeg 9.1 win64 build (BtbN),
+              # and copies whisper.cpp from repo/ffmpeg/
 ```
 
 Build and test:
@@ -193,7 +189,7 @@ MIT — see [LICENSE](LICENSE).
 
 **FFmpeg** (décodage audio) is linked dynamically and distributed as
 separate binaries built from the **BtbN `win64-lgpl-shared`** builds
-(FFmpeg n8.1, **LGPLv2.1+** — see `LICENSE-FFmpeg.txt` shipped in the
+(FFmpeg 9.x, **LGPLv2.1+** — see `LICENSE-FFmpeg.txt` shipped in the
 archive). The project's own source code stays under MIT; FFmpeg's
 obligations (LGPL notice, source availability) are carried by the
 bundled FFmpeg binaries.

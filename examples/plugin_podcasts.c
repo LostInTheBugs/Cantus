@@ -7,14 +7,16 @@
  * Le MOTEUR joue un épisode directement par son URL (FFmpeg ouvre les
  * URL HTTP/HTTPS) : le client envoie {"cmd":"open","path":"<url>"}.
  *
- * Serveur HTTP sur le port 8082 (PODCAST_PORT) :
+ * Serveur HTTP sur 127.0.0.1:8082 (PODCAST_PORT), réservé au client
+ * local ; les POST doivent être en application/json :
  *   GET  /podcasts              → liste des abonnements (JSON)
  *   POST /podcasts              → abonner {"url":"https://.../feed.xml"}
  *   POST /podcasts/del          → désabonner {"url":"..."}
  *   GET  /podcasts/episodes?feed=<url> → épisodes d'un abonnement
  *   POST /episodes              → état {"feed","url","played","pos"}
  *   POST /refresh               → vérifie tous les flux (nouveaux épisodes)
- *   POST /download              → télécharge un épisode {"url":"..."}
+ *   POST /download              → télécharge un épisode {"url":"...",
+ *                                 "dest":"C:\\dossier\\ep.mp3"}
  *
  * Données dans %APPDATA%\Cantus\podcasts\ (podcasts.txt +
  * episodes.txt, une entrée par ligne, séparateur '|').
@@ -243,8 +245,11 @@ static void store_save(void)
 /* ------------------------------------------------------------------ */
 static int fetch_url(const char* url, char** out, int* out_len)
 {
+    /* WinINet ouvre aussi file:// et ftp:// : on se limite au Web */
+    if (_strnicmp(url, "http://", 7) && _strnicmp(url, "https://", 8))
+        return -1;
     wchar_t wurl[1024];
-    MultiByteToWideChar(CP_UTF8, 0, url, -1, wurl, 1024);
+    if (!MultiByteToWideChar(CP_UTF8, 0, url, -1, wurl, 1024)) return -1;
     /* 2 tentatives : les erreurs réseau sont souvent transitoires */
     for (int attempt = 0; attempt < 2; attempt++) {
         {
@@ -689,6 +694,72 @@ static int refresh_all(int* new_total)
     return 0;
 }
 
+/* Le nom se termine-t-il par une extension audio connue ? */
+static int has_audio_ext(const char* name)
+{
+    static const char* const exts[] = {
+        ".mp3", ".m4a", ".m4b", ".mp4", ".aac", ".ogg", ".oga", ".opus",
+        ".flac", ".wav", ".wma", ".webm"
+    };
+    const char* dot = strrchr(name, '.');
+    if (!dot) return 0;
+    for (size_t i = 0; i < sizeof(exts) / sizeof(exts[0]); i++)
+        if (!_stricmp(dot, exts[i])) return 1;
+    return 0;
+}
+
+/* Réduit les « \\ » du JSON à un seul « \ » (json_str_val ne décode
+ * pas les échappements). */
+static void json_unescape_backslashes(char* s)
+{
+    char* w = s;
+    for (const char* r = s; *r; r++) {
+        if (r[0] == '\\' && r[1] == '\\') r++;
+        *w++ = *r;
+    }
+    *w = 0;
+}
+
+/* Destination acceptée : fichier audio, chemin complet (C:\... ou
+ * partage réseau \\serveur\...). */
+static int dest_is_valid(const char* dest)
+{
+    const char* rest;
+    if (((dest[0] >= 'A' && dest[0] <= 'Z') ||
+         (dest[0] >= 'a' && dest[0] <= 'z')) &&
+        dest[1] == ':' && (dest[2] == '\\' || dest[2] == '/'))
+        rest = dest + 2;
+    else if (dest[0] == '\\' && dest[1] == '\\' &&
+             dest[2] != '?' && dest[2] != '.')
+        rest = dest + 2;
+    else
+        return 0;
+    /* pas de « : » ailleurs (flux NTFS), pas de caractère interdit */
+    if (strpbrk(rest, ":*?\"<>|")) return 0;
+    return has_audio_ext(rest);
+}
+
+/* Nom de fichier local tiré de l'URL : dernier segment sans paramètres,
+ * caractères simples uniquement, extension audio garantie. */
+static int name_from_url(const char* url, char* out, size_t out_size)
+{
+    size_t end = strcspn(url, "?#");
+    size_t start = end;
+    while (start > 0 && url[start - 1] != '/') start--;
+    if (start == end) return -1;
+    size_t o = 0;
+    for (size_t i = start; i < end && o < out_size - 5; i++) {
+        char ch = url[i];
+        int ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                 (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' ||
+                 ch == '.';
+        out[o++] = ok ? ch : '_';
+    }
+    out[o] = 0;
+    if (!has_audio_ext(out)) strcpy(out + o, ".mp3");
+    return 0;
+}
+
 static int download_episode_to(const char* url, const char* dest)
 {
     char* data = NULL;
@@ -697,17 +768,20 @@ static int download_episode_to(const char* url, const char* dest)
     if (len < 1000) { free(data); return -1; }   /* pas un MP3 */
     wchar_t path[MAX_PATH];
     if (dest && dest[0]) {
-        MultiByteToWideChar(CP_UTF8, 0, dest, -1, path, MAX_PATH);
+        if (!MultiByteToWideChar(CP_UTF8, 0, dest, -1, path, MAX_PATH)) {
+            free(data);
+            return -1;
+        }
     } else {
-        /* nom : dernier segment de l'URL, dans le dossier de stockage */
+        /* nom tiré de l'URL, dans le dossier de stockage */
         wchar_t dir[MAX_PATH];
         store_dir(dir, MAX_PATH);
-        const char* name = strrchr(url, '/');
-        name = name ? name + 1 : url;
-        if (!*name) { free(data); return -1; }
-        wchar_t wname[128];
-        MultiByteToWideChar(CP_UTF8, 0, name, -1, wname, 128);
-        swprintf(path, MAX_PATH, L"%ls\\%ls", dir, wname);
+        char name[128];
+        if (name_from_url(url, name, sizeof(name)) != 0) {
+            free(data);
+            return -1;
+        }
+        swprintf(path, MAX_PATH, L"%ls\\%hs", dir, name);
     }
     HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
                            FILE_ATTRIBUTE_NORMAL, NULL);
@@ -789,7 +863,6 @@ static void send_json(SOCKET c, int code, const char* body)
         "HTTP/1.1 %d %s\r\n"
         "Content-Type: application/json\r\n"
         "Content-Length: %d\r\n"
-        "Access-Control-Allow-Origin: *\r\n"
         "Connection: close\r\n\r\n",
         code, code == 200 ? "OK" : "Error", len);
     send(c, hdr, (int)strlen(hdr), 0);
@@ -1200,10 +1273,16 @@ static void handle_post(SOCKET c, const char* path, const char* body)
         snprintf(resp, sizeof(resp), "{\"ok\":1,\"new\":%d}", total);
         send_json(c, 200, resp);
     } else if (!strcmp(path, "/download")) {
-        char url[512], dest[MAX_PATH * 2];
+        char url[512], dest[MAX_PATH * 4];
         json_str_val(body, "url", url, sizeof(url));
         json_str_val(body, "dest", dest, sizeof(dest));
+        json_unescape_backslashes(dest);
         if (!url[0]) { send_json(c, 400, "{\"error\":\"url required\"}"); return; }
+        if (dest[0] && !dest_is_valid(dest)) {
+            send_json(c, 400, "{\"error\":\"dest must be a full path "
+                              "to an audio file\"}");
+            return;
+        }
         if (download_episode_to(url, dest) == 0)
             send_json(c, 200, "{\"ok\":1}");
         else
@@ -1211,6 +1290,19 @@ static void handle_post(SOCKET c, const char* path, const char* body)
     } else {
         send_json(c, 404, "{\"error\":\"not found\"}");
     }
+}
+
+/* Requête destinée à ce service et venant d'un client local : Host doit
+ * nommer cette machine, et aucune page web n'est cliente (Origin absent). */
+static int request_is_local(const char* req)
+{
+    char v[128], want[64];
+    if (http_header(req, "Origin", v, sizeof(v))) return 0;
+    if (!http_header(req, "Host", v, sizeof(v))) return 0;
+    snprintf(want, sizeof(want), "127.0.0.1:%d", PODCAST_PORT);
+    if (!strcmp(v, want)) return 1;
+    snprintf(want, sizeof(want), "localhost:%d", PODCAST_PORT);
+    return !_stricmp(v, want);
 }
 
 static void handle_client(SOCKET c)
@@ -1251,13 +1343,13 @@ static void handle_client(SOCKET c)
         log_line(m);
     }
 
-    if (!strcmp(method, "GET")) {
-        /* les vieux clients envoient un GET avec un corps au lieu d'un
-         * vrai POST : on le traite comme un POST par tolérance */
-        if (body[0]) handle_post(c, path, body);
-        else handle_get(c, path, query);
+    if (!request_is_local(req)) {
+        send_json(c, 403, "{\"error\":\"forbidden\"}");
+    } else if (!strcmp(method, "GET")) {
+        handle_get(c, path, query);
     } else if (!strcmp(method, "POST")) {
-        handle_post(c, path, body);
+        if (http_post_is_json(req)) handle_post(c, path, body);
+        else send_json(c, 403, "{\"error\":\"application/json required\"}");
     } else {
         send_json(c, 405, "{\"error\":\"method\"}");
     }
@@ -1288,7 +1380,7 @@ static int server_start(void)
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = htons(PODCAST_PORT);
     if (bind(g_listen, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
         closesocket(g_listen);
