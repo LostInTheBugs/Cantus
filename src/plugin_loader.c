@@ -498,20 +498,31 @@ int mp_plugins_check_updates(void)
     return updated;
 }
 
-/* Métadonnée d'un fichier : premier plugin SERVICE actif. */
+/* Métadonnée d'un fichier : premier plugin SERVICE actif. Les plugins
+ * gardent leurs tags dans des tampons statiques : on les appelle un
+ * thread à la fois et on renvoie une copie (64 emplacements tournants). */
 const char* mp_plugins_get_metadata(const char* path, const char* field)
 {
+    static SRWLOCK lock = SRWLOCK_INIT;
+    static char slots[64][512];
+    static unsigned next = 0;
     if (!field) return NULL;
-    for (int i = 0; i < g_count; i++) {
+    char* out = NULL;
+    AcquireSRWLockExclusive(&lock);
+    for (int i = 0; i < g_count && !out; i++) {
         mp_plugin* p = &g_plugins[i];
         if (!p->enabled || !p->api) continue;
         if (!(p->api->type() & MP_PLUGIN_SERVICE)) continue;
         if (p->api->get_metadata) {
             const char* v = p->api->get_metadata(p, path, field);
-            if (v && v[0]) return v;
+            if (v && v[0]) {
+                out = slots[next++ % 64];
+                strncpy(out, v, sizeof(slots[0]) - 1);
+            }
         }
     }
-    return NULL;
+    ReleaseSRWLockExclusive(&lock);
+    return out;
 }
 
 /* Applique les peaux des plugins de type SKIN actifs (appelé par l'UI).

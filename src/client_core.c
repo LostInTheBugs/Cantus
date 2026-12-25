@@ -14,6 +14,7 @@
 #include <string.h>
 
 #include "client_core.h"
+#include "json_mini.h"
 #include "svc.h"
 /* playlist locale du client (cache de /api/plist) */
 #define PLAYLIST_MAX 4096
@@ -24,6 +25,7 @@ extern int g_plist_idx;
 extern void playlist_win_rebuild(void);   /* fenêtre playlist (main.c) */
 
 static cc_state_t g_cc;
+static int g_plist_rev = -1;        /* révision de la copie locale */
 static volatile LONG g_started = 0;
 static HANDLE g_core_proc = NULL;   /* processus du moteur (si lancé ici) */
 
@@ -90,37 +92,21 @@ static http_resp cc_http2(const char* method, const char* path,
  * config.yml de lui-même). */
 void cc_push_web_config(int enabled, int port, const char* ips)
 {
+    /* ips : adresses séparées par « ; » (aucun caractère à échapper) */
     char body[1024];
-    snprintf(body, sizeof(body), "web_enabled=%d&web_port=%d&web_ips=%s",
-             enabled ? 1 : 0, port, ips);
-    HINTERNET inet = InternetOpenA("Cantus-Client/1.0",
-                                   INTERNET_OPEN_TYPE_DIRECT, NULL, NULL, 0);
-    if (!inet) return;
-    DWORD to = 3000;
-    InternetSetOption(inet, INTERNET_OPTION_CONNECT_TIMEOUT, &to, sizeof(to));
-    InternetSetOption(inet, INTERNET_OPTION_RECEIVE_TIMEOUT, &to, sizeof(to));
-    HINTERNET conn = InternetConnectA(inet, "127.0.0.1", (INTERNET_PORT)CC_PORT,
-                                      NULL, NULL, INTERNET_SERVICE_HTTP, 0, 0);
-    if (conn) {
-        HINTERNET h = HttpOpenRequestA(conn, "POST", "/api/config", NULL, NULL,
-                                       NULL, INTERNET_FLAG_RELOAD |
-                                       INTERNET_FLAG_NO_CACHE_WRITE, 0);
-        if (h) {
-            HttpSendRequestA(h,
-                             "Content-Type: application/x-www-form-urlencoded\r\n",
-                             (DWORD)-1L, (LPVOID)body, (DWORD)strlen(body));
-            InternetCloseHandle(h);
-        }
-        InternetCloseHandle(conn);
-    }
-    InternetCloseHandle(inet);
+    snprintf(body, sizeof(body),
+             "{\"web_enabled\":%d,\"web_port\":%d,\"web_ips\":\"%s\"}",
+             enabled ? 1 : 0, port, ips ? ips : "");
+    http_resp r = cc_http2("POST", "/api/config", body);
+    free(r.body);
 }
 
 void cc_push_log_level(int lvl)
 {
     char body[64];
     snprintf(body, sizeof(body), "{\"log_level\":%d}", lvl);
-    cc_http2("POST", "/api/config", body);
+    http_resp r = cc_http2("POST", "/api/config", body);
+    free(r.body);
 }
 
 /* ------------------------------------------------------------------ */
@@ -266,35 +252,12 @@ void cc_cmd_path(const char* cmd, const char* path)
 
 static double json_num(const char* s, const char* key, double def)
 {
-    char pat[64];
-    snprintf(pat, sizeof(pat), "\"%s\":", key);
-    const char* p = s ? strstr(s, pat) : NULL;
-    if (!p) return def;
-    return atof(p + strlen(pat));
+    return json_number(json_get(s, key), def);
 }
 
 static void json_str(const char* s, const char* key, char* out, int outsz)
 {
-    out[0] = 0;
-    if (!s) return;
-    char pat[64];
-    snprintf(pat, sizeof(pat), "\"%s\":\"", key);
-    const char* p = strstr(s, pat);
-    if (!p) return;
-    p += strlen(pat);
-    const char* e = strchr(p, '"');
-    if (!e) return;
-    int n = (int)(e - p);
-    if (n >= outsz) n = outsz - 1;
-    memcpy(out, p, (size_t)n);
-    out[n] = 0;
-    /* dé-échappement simple */
-    char* w = out;
-    for (char* r = out; *r; r++) {
-        if (*r == '\\' && r[1]) { r++; *w++ = *r; }
-        else *w++ = *r;
-    }
-    *w = 0;
+    json_string(json_get(s, key), out, (size_t)outsz);
 }
 
 void cc_poll(void)
@@ -313,10 +276,11 @@ void cc_poll(void)
         json_str(r.body, "artist", g_cc.artist, sizeof(g_cc.artist));
         json_str(r.body, "album",  g_cc.album,  sizeof(g_cc.album));
         json_str(r.body, "year",   g_cc.year,   sizeof(g_cc.year));
-        /* le moteur a plus de pistes que la liste locale (scan de
-         * dossier « Open folder », playlist d'un podcast…) :
-         * synchronise la liste et reconstruit la fenêtre */
-        if (g_cc.count != g_plist_n) {
+        /* la liste du moteur a changé (« Open folder », playlist d'un
+         * podcast…), même à longueur égale : synchronise la copie
+         * locale et reconstruit la fenêtre */
+        int rev = (int)json_num(r.body, "rev", -1);
+        if (g_cc.count != g_plist_n || rev != g_plist_rev) {
             cc_plist_refresh();
             playlist_win_rebuild();
             /* l'index local doit suivre le moteur */
@@ -344,57 +308,31 @@ void cc_plist_refresh(void)
         if (g_plist_title[i]) { free(g_plist_title[i]); g_plist_title[i] = NULL; }
     }
     g_plist_n = 0;
-    const char* p = strstr(r.body, "\"items\":[");
-    if (p) {
-        p += 9;
-        while (*p && *p != ']' && g_plist_n < PLAYLIST_MAX) {
-            if (*p == '"') {
-                p++;
-                char item[MAX_PATH * 2];
-                int o = 0;
-                while (*p && *p != '"' && o < (int)sizeof(item) - 1) {
-                    if (*p == '\\' && p[1]) { p++; }
-                    item[o++] = *p++;
-                }
-                item[o] = 0;
-                wchar_t wp[MAX_PATH * 2];
-                MultiByteToWideChar(CP_UTF8, 0, item, -1, wp, MAX_PATH * 2);
-                g_plist[g_plist_n] = _wcsdup(wp);
-                g_plist_title[g_plist_n] = NULL;
-                g_plist_n++;
-                if (*p == '"') p++;
-            } else p++;
-        }
-        /* diagnostic : nombre d'items après refresh */
-        { FILE* lf = _wfopen(L"logs\\cantus.log", L"a");
-          if (lf) { fprintf(lf, "PLIST: %d items\n", g_plist_n); fclose(lf); } }
+    char item[MAX_PATH * 6];
+    wchar_t w[MAX_PATH * 4];
+    for (const char* v = json_first(json_get(r.body, "items"));
+         v && g_plist_n < PLAYLIST_MAX; v = json_next(v)) {
+        json_string(v, item, sizeof(item));
+        if (!MultiByteToWideChar(CP_UTF8, 0, item, -1, w, MAX_PATH * 4))
+            w[0] = 0;
+        g_plist[g_plist_n] = _wcsdup(w);
+        g_plist_title[g_plist_n] = NULL;
+        if (!g_plist[g_plist_n]) break;
+        g_plist_n++;
     }
-    /* titres d'épisodes : le tableau "titles" suit le même ordre */
-    p = strstr(r.body, "\"titles\":[");
-    if (p) {
-        p += 10;
-        int i = 0;
-        while (*p && *p != ']' && i < g_plist_n) {
-            if (*p == '"') {
-                p++;
-                char item[MAX_PATH * 2];
-                int o = 0;
-                while (*p && *p != '"' && o < (int)sizeof(item) - 1) {
-                    if (*p == '\\' && p[1]) { p++; }
-                    item[o++] = *p++;
-                }
-                item[o] = 0;
-                if (item[0]) {
-                    wchar_t wt[MAX_PATH * 2];
-                    MultiByteToWideChar(CP_UTF8, 0, item, -1, wt,
-                                        MAX_PATH * 2);
-                    g_plist_title[i] = _wcsdup(wt);
-                }
-                i++;
-                if (*p == '"') p++;
-            } else p++;
-        }
+    /* diagnostic : nombre d'items après refresh */
+    { FILE* lf = _wfopen(L"logs\\cantus.log", L"a");
+      if (lf) { fprintf(lf, "PLIST: %d items\n", g_plist_n); fclose(lf); } }
+    /* titres d'épisodes : même ordre, "" si aucun */
+    int i = 0;
+    for (const char* v = json_first(json_get(r.body, "titles"));
+         v && i < g_plist_n; v = json_next(v), i++) {
+        json_string(v, item, sizeof(item));
+        if (item[0] &&
+            MultiByteToWideChar(CP_UTF8, 0, item, -1, w, MAX_PATH * 4))
+            g_plist_title[i] = _wcsdup(w);
     }
+    g_plist_rev = (int)json_num(r.body, "rev", -1);
     free(r.body);
 }
 

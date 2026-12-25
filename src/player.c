@@ -30,6 +30,8 @@
 #include "player.h"
 #include "plugin_loader.h"
 
+static void close_locked(void);
+static void dj_close_locked(void);
 static uint32_t g_device_rate = 44100; /* taux du périph (défini plus bas) */
 
 /* ------------------------------------------------------------------ */
@@ -46,6 +48,7 @@ static volatile LONG    g_dj_eof = 0;
 static volatile LONG    g_dj_paused = 0;
 static volatile LONG    g_dj_stop = 0;     /* arrêt demandé du thread */
 static HANDLE           g_dj_thread = NULL;
+static CRITICAL_SECTION g_dj_lock;         /* une ouverture/fermeture à la fois */
 static volatile float   g_dj_vol_a = 1.0f; /* volumes des platines */
 static volatile float   g_dj_vol_b = 1.0f;
 static volatile float   g_dj_xf = 0.5f;    /* crossfader 0 = A, 1 = B */
@@ -149,9 +152,9 @@ static DWORD WINAPI dj_decode_thread(LPVOID arg)
     return 0;
 }
 
-int mp_dj_b_open(const char* path)
+static int dj_open_locked(const char* path)
 {
-    mp_dj_b_close();
+    dj_close_locked();
     int ret = -1;
     int stream = -1;
     AVFormatContext* fmt = NULL;
@@ -199,7 +202,22 @@ done:
     return ret;
 }
 
+int mp_dj_b_open(const char* path)
+{
+    EnterCriticalSection(&g_dj_lock);
+    int rc = dj_open_locked(path);
+    LeaveCriticalSection(&g_dj_lock);
+    return rc;
+}
+
 void mp_dj_b_close(void)
+{
+    EnterCriticalSection(&g_dj_lock);
+    dj_close_locked();
+    LeaveCriticalSection(&g_dj_lock);
+}
+
+static void dj_close_locked(void)
 {
     InterlockedExchange(&g_dj_active, 0);
     InterlockedExchange(&g_dj_stop, 1);
@@ -379,6 +397,14 @@ static volatile LONG  g_state = MP_STATE_STOPPED;
 static volatile LONG  g_interrupt = 0;        /* demande d'arrêt du décodage */
 static volatile LONG  g_eof = 0;              /* fin de fichier atteinte */
 static volatile LONG  g_shutdown = 0;         /* arrêt définitif du thread */
+static volatile LONG  g_hold = 0;             /* décodeur tenu à l'écart des
+                                                 contextes FFmpeg */
+/* Une seule commande à la fois (open, stop, seek…) : les appels viennent
+ * de plusieurs threads (HTTP, timer, plugins). Les lectures d'état
+ * (mp_get_*) ne prennent pas ce verrou, elles restent immédiates même
+ * pendant l'ouverture lente d'une adresse réseau. */
+static CRITICAL_SECTION g_ctl_lock;
+static CRITICAL_SECTION g_path_lock;          /* protège g_path */
 static volatile LONG  g_wake = 0;             /* signal "décode !" */
 static volatile LONG  g_decoding = 0;         /* le thread est dans la boucle */
 static volatile LONG  g_volume_pct = 80;      /* 0..100 */
@@ -459,7 +485,7 @@ static uint32_t web_ring_write_bp(const float* data, uint32_t frames)
     /* Le décodage doit rester interruptible : sans les tests
      * g_interrupt / g_state, mp_stop() et mp_seek() attendent
      * g_decoding indéfiniment dès que le ring est plein. */
-    while (pushed < frames && !g_shutdown && !g_interrupt &&
+    while (pushed < frames && !g_shutdown && !g_interrupt && !g_hold &&
            g_state == MP_STATE_PLAYING) {
         LONG wr = g_web_tail;
         LONG fl = web_read_floor();
@@ -564,9 +590,15 @@ uint32_t mp_web_read_n(int id, float* dst, uint32_t frames)
     }
 #ifdef MP_CORE
     if (used == 0) {
-        if (g_eof && g_state == MP_STATE_PLAYING)
-            InterlockedCompareExchange((LONG*)&g_state, MP_STATE_FINISHED,
-                                       MP_STATE_PLAYING);
+        /* sous verrou : mp_open ne peut pas démarrer un nouveau morceau
+         * entre le test de fin et le changement d'état */
+        if (g_eof && g_state == MP_STATE_PLAYING) {
+            EnterCriticalSection(&g_web_rd_lock);
+            if (g_eof)
+                InterlockedCompareExchange((LONG*)&g_state, MP_STATE_FINISHED,
+                                           MP_STATE_PLAYING);
+            LeaveCriticalSection(&g_web_rd_lock);
+        }
         return 0;
     }
 #else
@@ -642,7 +674,7 @@ static HANDLE g_thread = NULL;
 static int interrupt_cb(void* opaque)
 {
     (void)opaque;
-    return g_interrupt ? 1 : 0;
+    return g_interrupt || g_shutdown;
 }
 
 /* ------------------------------------------------------------------ */
@@ -671,6 +703,29 @@ static int setup_swr(void)
 /* ------------------------------------------------------------------ */
 /* Thread de décodage                                                  */
 /* ------------------------------------------------------------------ */
+/* Éloigne le décodeur des contextes FFmpeg et attend qu'il en soit
+ * sorti ; il ne peut pas y revenir avant decoder_release(). Verrou de
+ * commande tenu par l'appelant. */
+static void decoder_hold(void)
+{
+    InterlockedExchange(&g_hold, 1);
+    InterlockedExchange(&g_interrupt, 1);
+    while (InterlockedCompareExchange(&g_decoding, 0, 0)) Sleep(1);
+    /* l'interruption agit aussi sur av_seek_frame / avformat_open_input,
+     * appelés ensuite par la commande : on la lève */
+    InterlockedExchange(&g_interrupt, 0);
+}
+
+static void decoder_release(void)
+{
+    InterlockedExchange(&g_hold, 0);
+}
+
+/* Paquets illisibles d'affilée tolérés avant de considérer le morceau
+ * comme terminé (~25 s de MP3). Le compteur repart à zéro dès qu'un
+ * bloc est décodé. */
+#define MAX_DECODE_ERRORS 1000
+
 static DWORD WINAPI decode_thread(LPVOID unused)
 {
     (void)unused;
@@ -679,30 +734,45 @@ static DWORD WINAPI decode_thread(LPVOID unused)
     AVFrame*  frame = av_frame_alloc();
     float*    out_buf = NULL;
     int       out_cap = 0;
+    int       errors = 0;     /* erreurs de décodage consécutives */
 
     while (!g_shutdown) {
         /* Attend le signal de lecture */
         while (!g_wake && !g_shutdown) Sleep(10);
         if (g_shutdown) break;
         g_wake = 0;
-        if (g_state != MP_STATE_PLAYING || !g_fmt) continue;
 
-        g_decoding = 1;
-        while (g_state == MP_STATE_PLAYING && !g_interrupt && !g_shutdown) {
+        /* se déclarer AVANT de tester g_hold : decoder_hold() attend
+         * g_decoding, les deux ne peuvent pas se manquer */
+        InterlockedExchange(&g_decoding, 1);
+        errors = 0;
+        while (g_state == MP_STATE_PLAYING && !g_hold && g_fmt && g_codec &&
+               !g_interrupt && !g_shutdown) {
             int r = av_read_frame(g_fmt, pkt);
             if (r == AVERROR_EOF) { g_eof = 1; break; }
+            if (r == AVERROR_INVALIDDATA && ++errors < MAX_DECODE_ERRORS)
+                continue;
             if (r < 0) { if (!g_interrupt) g_eof = 1; break; }
 
             if (pkt->stream_index == g_stream_idx) {
                 int sr = avcodec_send_packet(g_codec, pkt);
                 av_packet_unref(pkt);
-                if (sr < 0 && sr != AVERROR(EAGAIN)) break;
+                if (sr < 0 && sr != AVERROR(EAGAIN)) {
+                    /* paquet abîmé : on passe au suivant */
+                    if (++errors < MAX_DECODE_ERRORS) continue;
+                    g_eof = 1;
+                    break;
+                }
 
                 for (;;) {
                     int rr = avcodec_receive_frame(g_codec, frame);
                     if (rr == AVERROR(EAGAIN)) break;
                     if (rr == AVERROR_EOF) { g_eof = 1; break; }
-                    if (rr < 0) break;
+                    if (rr < 0) {
+                        if (++errors >= MAX_DECODE_ERRORS) g_eof = 1;
+                        break;
+                    }
+                    errors = 0;
 
                     EnterCriticalSection(&g_swr_lock);
                     int out_samples = g_swr ? swr_get_out_samples(g_swr, frame->nb_samples) : 0;
@@ -732,7 +802,7 @@ static DWORD WINAPI decode_thread(LPVOID unused)
                         uint32_t pushed = 0;
                         while (pushed < (uint32_t)got &&
                                g_state == MP_STATE_PLAYING &&
-                               !g_interrupt && !g_shutdown) {
+                               !g_interrupt && !g_hold && !g_shutdown) {
 #ifdef MP_CORE
                             /* core : pas de carte son — la backpressure
                              * se fait sur le ring de diffusion : le
@@ -750,14 +820,16 @@ static DWORD WINAPI decode_thread(LPVOID unused)
                             if (pushed < (uint32_t)got) Sleep(5);
 #endif
                         }
-                        if (g_state != MP_STATE_PLAYING || g_interrupt || g_shutdown) break;
+                        if (g_state != MP_STATE_PLAYING || g_interrupt ||
+                            g_hold || g_shutdown) break;
                     }
                 }
+                if (g_eof) break;
             } else {
                 av_packet_unref(pkt);
             }
         }
-        g_decoding = 0;
+        InterlockedExchange(&g_decoding, 0);
     }
 
     free(out_buf);
@@ -818,6 +890,9 @@ int mp_init(void)
 {
     InitializeCriticalSection(&g_swr_lock);
     InitializeCriticalSection(&g_web_rd_lock);
+    InitializeCriticalSection(&g_ctl_lock);
+    InitializeCriticalSection(&g_dj_lock);
+    InitializeCriticalSection(&g_path_lock);
     ring_init(&g_ring);
 
 #ifndef MP_CORE
@@ -845,11 +920,23 @@ int mp_init(void)
     return 0;
 }
 
+/* Remplace le chemin du morceau courant (NULL = aucun). */
+static void set_path(const char* path)
+{
+    char* np = path ? _strdup(path) : NULL;
+    EnterCriticalSection(&g_path_lock);
+    char* old = g_path;
+    g_path = np;
+    LeaveCriticalSection(&g_path_lock);
+    free(old);
+}
+
 void mp_shutdown(void)
 {
     g_shutdown = 1;
     g_interrupt = 1;
     g_wake = 1;
+    EnterCriticalSection(&g_ctl_lock);
     if (g_thread) {
         WaitForSingleObject(g_thread, 3000);
         CloseHandle(g_thread);
@@ -861,38 +948,39 @@ void mp_shutdown(void)
         g_device_ok = 0;
     }
 #endif
-    if (g_swr) { swr_free(&g_swr); g_swr = NULL; }
+    if (g_swr) { EnterCriticalSection(&g_swr_lock); swr_free(&g_swr); g_swr = NULL; LeaveCriticalSection(&g_swr_lock); }
     if (g_codec) { avcodec_free_context(&g_codec); g_codec = NULL; }
     if (g_fmt) { avformat_close_input(&g_fmt); g_fmt = NULL; }
-    free(g_path); g_path = NULL;
+    set_path(NULL);
     g_stream_idx = -1;
     g_state = MP_STATE_STOPPED;
-    DeleteCriticalSection(&g_web_rd_lock);
-    DeleteCriticalSection(&g_swr_lock);
+    /* les verrous ne sont pas détruits : un thread HTTP peut encore
+     * lire l'état, et le processus se termine juste après */
+    LeaveCriticalSection(&g_ctl_lock);
 }
 
-int mp_open(const char* path)
+static int open_locked(const char* path)
 {
-    mp_close();
+    close_locked();
 
     g_fmt = avformat_alloc_context();
     if (!g_fmt) return -1;
     g_fmt->interrupt_callback.callback = interrupt_cb;
     g_fmt->interrupt_callback.opaque = NULL;
 
-    if (avformat_open_input(&g_fmt, path, NULL, NULL) < 0) { mp_close(); return -1; }
-    if (avformat_find_stream_info(g_fmt, NULL) < 0)        { mp_close(); return -1; }
+    if (avformat_open_input(&g_fmt, path, NULL, NULL) < 0) { close_locked(); return -1; }
+    if (avformat_find_stream_info(g_fmt, NULL) < 0)        { close_locked(); return -1; }
     g_stream_idx = av_find_best_stream(g_fmt, AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0);
-    if (g_stream_idx < 0) { mp_close(); return -1; }
+    if (g_stream_idx < 0) { close_locked(); return -1; }
 
     AVStream* st = g_fmt->streams[g_stream_idx];
     const AVCodec* dec = avcodec_find_decoder(st->codecpar->codec_id);
-    if (!dec) { mp_close(); return -1; }
+    if (!dec) { close_locked(); return -1; }
 
     g_codec = avcodec_alloc_context3(dec);
-    if (!g_codec) { mp_close(); return -1; }
-    if (avcodec_parameters_to_context(g_codec, st->codecpar) < 0) { mp_close(); return -1; }
-    if (avcodec_open2(g_codec, dec, NULL) < 0)                    { mp_close(); return -1; }
+    if (!g_codec) { close_locked(); return -1; }
+    if (avcodec_parameters_to_context(g_codec, st->codecpar) < 0) { close_locked(); return -1; }
+    if (avcodec_open2(g_codec, dec, NULL) < 0)                    { close_locked(); return -1; }
 
     g_src_rate = g_codec->sample_rate > 0 ? (double)g_codec->sample_rate : 44100.0;
     g_duration = 0.0;
@@ -901,61 +989,74 @@ int mp_open(const char* path)
     else if (st->duration > 0)
         g_duration = (double)st->duration * av_q2d(st->time_base);
 
-    free(g_path);
-    g_path = _strdup(path);
+    set_path(path);
 
-    if (setup_swr() < 0) { mp_close(); return -1; }
+    if (setup_swr() < 0) { close_locked(); return -1; }
 
 #ifndef MP_CORE
     ring_clear(&g_ring);
 #endif
     mp_web_flush();
+    EnterCriticalSection(&g_web_rd_lock);
     g_eof = 0;
-    g_interrupt = 0;
     g_played = 0;
     g_state = MP_STATE_PLAYING;
+    LeaveCriticalSection(&g_web_rd_lock);
     g_wake = 1;
     return 0;
 }
 
+int mp_open(const char* path)
+{
+    EnterCriticalSection(&g_ctl_lock);
+    int rc = open_locked(path);
+    LeaveCriticalSection(&g_ctl_lock);
+    return rc;
+}
+
 void mp_close(void)
 {
-    if (g_state != MP_STATE_STOPPED || g_decoding) {
-        g_interrupt = 1;
-        while (g_decoding) Sleep(5);
-    }
-    g_interrupt = 0;
+    EnterCriticalSection(&g_ctl_lock);
+    close_locked();
+    LeaveCriticalSection(&g_ctl_lock);
+}
+
+static void close_locked(void)
+{
+    decoder_hold();
+    g_state = MP_STATE_STOPPED;   /* avant decoder_release() */
     if (g_swr) { EnterCriticalSection(&g_swr_lock); swr_free(&g_swr); g_swr = NULL; LeaveCriticalSection(&g_swr_lock); }
     if (g_codec) { avcodec_free_context(&g_codec); g_codec = NULL; }
     if (g_fmt) { avformat_close_input(&g_fmt); g_fmt = NULL; }
-    free(g_path); g_path = NULL;
+    set_path(NULL);
     g_stream_idx = -1;
     g_duration = 0.0;
     g_eof = 0;
     g_played = 0;
     ring_clear(&g_ring);
-    g_state = MP_STATE_STOPPED;
+    decoder_release();
 }
 
 void mp_play(void)
 {
+    EnterCriticalSection(&g_ctl_lock);
     if (g_state == MP_STATE_PAUSED || g_state == MP_STATE_FINISHED || g_state == MP_STATE_STOPPED) {
         if (g_fmt) {
             /* retour à 0 si on était en FINISHED, sinon reprise */
             if (g_state == MP_STATE_FINISHED) {
-                g_interrupt = 1;
-                while (g_decoding) Sleep(5);
-                g_interrupt = 0;
+                decoder_hold();
                 av_seek_frame(g_fmt, -1, 0, AVSEEK_FLAG_BACKWARD);
                 avcodec_flush_buffers(g_codec);
                 ring_clear(&g_ring);
                 g_eof = 0;
                 g_played = 0;
+                decoder_release();
             }
             g_state = MP_STATE_PLAYING;
             g_wake = 1;
         }
     }
+    LeaveCriticalSection(&g_ctl_lock);
 }
 
 void mp_pause(void)
@@ -966,17 +1067,21 @@ void mp_pause(void)
 
 void mp_play_pause(void)
 {
+    EnterCriticalSection(&g_ctl_lock);
     if (g_state == MP_STATE_PLAYING) mp_pause();
     else mp_play();
+    LeaveCriticalSection(&g_ctl_lock);
 }
 
 void mp_stop(void)
 {
-    if (g_state == MP_STATE_STOPPED) return;
+    EnterCriticalSection(&g_ctl_lock);
+    if (g_state == MP_STATE_STOPPED) {
+        LeaveCriticalSection(&g_ctl_lock);
+        return;
+    }
     /* arrête le décodage en cours */
-    g_interrupt = 1;
-    while (g_decoding) Sleep(5);
-    g_interrupt = 0;
+    decoder_hold();
     /* retour à 0 */
     if (g_fmt) {
         av_seek_frame(g_fmt, -1, 0, AVSEEK_FLAG_BACKWARD);
@@ -988,18 +1093,22 @@ void mp_stop(void)
     g_eof = 0;
     g_played = 0;
     g_state = MP_STATE_STOPPED;
+    decoder_release();
+    LeaveCriticalSection(&g_ctl_lock);
 }
 
 void mp_seek(double seconds)
 {
-    if (!g_fmt || g_state == MP_STATE_STOPPED) return;
+    EnterCriticalSection(&g_ctl_lock);
+    if (!g_fmt || g_state == MP_STATE_STOPPED) {
+        LeaveCriticalSection(&g_ctl_lock);
+        return;
+    }
     if (seconds < 0.0) seconds = 0.0;
     if (g_duration > 0.0 && seconds > g_duration) seconds = g_duration;
 
     /* arrête la boucle de décodage en cours */
-    g_interrupt = 1;
-    while (g_decoding) Sleep(5);
-    g_interrupt = 0;
+    decoder_hold();
 
     /* seek dans le flux + purge du décodeur */
     int64_t ts = (int64_t)(seconds * AV_TIME_BASE);
@@ -1012,7 +1121,9 @@ void mp_seek(double seconds)
                      __ATOMIC_RELAXED);
 
     if (g_state == MP_STATE_FINISHED) g_state = MP_STATE_PAUSED;
+    decoder_release();
     if (g_state == MP_STATE_PLAYING) g_wake = 1;
+    LeaveCriticalSection(&g_ctl_lock);
 }
 
 void mp_set_volume(float v)
@@ -1030,8 +1141,10 @@ void mp_set_speed(float s)
 {
     if (s < 0.5f) s = 0.5f;
     if (s > 2.0f) s = 2.0f;
+    EnterCriticalSection(&g_ctl_lock);
     g_speed = s;
     setup_swr();   /* recrée le resampler : effet au prochain bloc */
+    LeaveCriticalSection(&g_ctl_lock);
 }
 
 float mp_get_speed(void) { return g_speed; }
@@ -1051,4 +1164,19 @@ double mp_get_position(void)
 
 double mp_get_duration(void) { return g_duration; }
 
-const char* mp_get_file_name(void) { return g_path; }
+/* Renvoie une COPIE : le morceau peut changer pendant que l'appelant
+ * lit la chaîne. Les copies tournent sur 64 emplacements, chacune reste
+ * donc valable pendant les 63 appels suivants. */
+const char* mp_get_file_name(void)
+{
+    static char slots[64][2048];
+    static volatile LONG next = 0;
+    char* out = NULL;
+    EnterCriticalSection(&g_path_lock);
+    if (g_path) {
+        out = slots[(unsigned)InterlockedIncrement(&next) % 64];
+        strncpy(out, g_path, sizeof(slots[0]) - 1);
+    }
+    LeaveCriticalSection(&g_path_lock);
+    return out;
+}

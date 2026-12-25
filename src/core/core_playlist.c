@@ -18,7 +18,9 @@ int  g_plist_idx = -1;
 int  g_cd_mode = 0;
 
 static int g_shuffle = 0;
-static CRITICAL_SECTION g_plist_cs;
+static CRITICAL_SECTION g_plist_cs;    /* données (tenu brièvement) */
+static CRITICAL_SECTION g_nav_cs;      /* navigation ; pris AVANT g_plist_cs */
+static volatile LONG g_plist_rev = 0;
 
 /* ------------------------------------------------------------------ */
 /* Helpers UTF-8 <-> UTF-16                                            */
@@ -32,13 +34,20 @@ static void wide_to_utf8(const wchar_t* in, char* out, int out_bytes)
 void core_plist_init(void)
 {
     InitializeCriticalSection(&g_plist_cs);
+    InitializeCriticalSection(&g_nav_cs);
 }
 
 void core_plist_lock(void)   { EnterCriticalSection(&g_plist_cs); }
 void core_plist_unlock(void) { LeaveCriticalSection(&g_plist_cs); }
 
+LONG core_plist_revision(void)
+{
+    return InterlockedCompareExchange(&g_plist_rev, 0, 0);
+}
+
 void core_plist_clear(void)
 {
+    InterlockedIncrement(&g_plist_rev);
     for (int i = 0; i < g_plist_n; i++) {
         free(g_plist[i]);
         free(g_plist_title[i]);
@@ -101,27 +110,65 @@ static int playlist_cmp(const void* a, const void* b)
     return _wcsicmp(*(const wchar_t* const*)a, *(const wchar_t* const*)b);
 }
 
-int core_plist_open_folder(const wchar_t* dir)
+/* Ouvre l'index i. Verrou de navigation tenu, pas celui des données. */
+static int play_index_nav(int i)
 {
-    core_plist_clear();
-    playlist_scan(dir);
-    if (g_plist_n == 0) return -1;
-    qsort(g_plist, g_plist_n, sizeof(wchar_t*), playlist_cmp);
-    return core_plist_play_index(0);
-}
-
-int core_plist_play_index(int i)
-{
-    if (i < 0 || i >= g_plist_n) return -1;
+    char utf8[MAX_PATH * 6];
+    core_plist_lock();
+    if (i < 0 || i >= g_plist_n) {
+        core_plist_unlock();
+        return -1;
+    }
     g_plist_idx = i;
-    if (g_cd_mode) {
+    int cd = g_cd_mode;
+    if (!cd) wide_to_utf8(g_plist[i], utf8, sizeof(utf8));
+    core_plist_unlock();
+    if (cd) {
         /* CD audio : la piste i+1 via MCI */
         cd_play(i + 1);
         return 0;
     }
-    char utf8[MAX_PATH * 3];
-    wide_to_utf8(g_plist[i], utf8, sizeof(utf8));
     return mp_open(utf8);
+}
+
+int core_plist_play_index(int i)
+{
+    EnterCriticalSection(&g_nav_cs);
+    int rc = play_index_nav(i);
+    LeaveCriticalSection(&g_nav_cs);
+    return rc;
+}
+
+int core_plist_open_file(const char* utf8)
+{
+    EnterCriticalSection(&g_nav_cs);
+    int rc = mp_open(utf8);
+    LeaveCriticalSection(&g_nav_cs);
+    return rc;
+}
+
+void core_plist_replace_begin(void)
+{
+    EnterCriticalSection(&g_nav_cs);
+    core_plist_lock();
+    core_plist_clear();
+}
+
+int core_plist_replace_end(int start)
+{
+    core_plist_unlock();
+    int rc = start >= 0 ? play_index_nav(start) : 0;
+    LeaveCriticalSection(&g_nav_cs);
+    return rc;
+}
+
+int core_plist_open_folder(const wchar_t* dir)
+{
+    core_plist_replace_begin();
+    playlist_scan(dir);
+    if (g_plist_n > 0)
+        qsort(g_plist, g_plist_n, sizeof(wchar_t*), playlist_cmp);
+    return core_plist_replace_end(0);
 }
 
 void core_plist_set_shuffle(int on)
@@ -134,37 +181,58 @@ int core_plist_get_shuffle(void)
     return g_shuffle;
 }
 
+static void plist_next_nav(void)
+{
+    core_plist_lock();
+    int n = g_plist_n, cur = g_plist_idx, shuffle = g_shuffle;
+    core_plist_unlock();
+    if (n == 0) return;
+    if (shuffle && n > 1) {
+        int ni;
+        do { ni = rand() % n; } while (ni == cur);
+        if (play_index_nav(ni) == 0) return;
+        cur = ni;
+    }
+    /* fichier illisible : on essaie le suivant */
+    while (cur + 1 < n) {
+        if (play_index_nav(++cur) == 0) return;
+    }
+    core_plist_lock();
+    g_plist_idx = g_plist_n;           /* marque la fin de la playlist */
+    core_plist_unlock();
+    mp_stop();
+}
+
 void core_plist_next(void)
 {
-    if (g_plist_n == 0) return;
-    if (g_shuffle && g_plist_n > 1) {
-        int ni;
-        do { ni = rand() % g_plist_n; } while (ni == g_plist_idx);
-        if (core_plist_play_index(ni) == 0) return;
-    }
-    if (g_plist_idx + 1 >= g_plist_n) {
-        g_plist_idx = g_plist_n;       /* marque la fin de la playlist */
-        mp_stop();
-    } else if (core_plist_play_index(g_plist_idx + 1) != 0) {
-        g_plist_idx++;                 /* fichier illisible : on saute */
-        core_plist_next();
-    }
+    EnterCriticalSection(&g_nav_cs);
+    plist_next_nav();
+    LeaveCriticalSection(&g_nav_cs);
 }
 
 void core_plist_tick(void)
 {
-    if (g_plist_n > 0 && g_plist_idx >= 0 && g_plist_idx < g_plist_n &&
-        mp_get_state() == MP_STATE_FINISHED)
-        core_plist_next();
+    /* une navigation est déjà en cours : rien à enchaîner */
+    if (!TryEnterCriticalSection(&g_nav_cs)) return;
+    core_plist_lock();
+    int active = g_plist_n > 0 && g_plist_idx >= 0 && g_plist_idx < g_plist_n;
+    core_plist_unlock();
+    if (active && mp_get_state() == MP_STATE_FINISHED)
+        plist_next_nav();
+    LeaveCriticalSection(&g_nav_cs);
 }
 
 void core_plist_prev(void)
 {
-    if (g_plist_n == 0) return;
-    int i = g_plist_idx - 1;
-    if (i < 0) i = g_plist_n - 1;
-    if (core_plist_play_index(i) != 0) {
-        g_plist_idx = i;
-        core_plist_prev();
+    EnterCriticalSection(&g_nav_cs);
+    core_plist_lock();
+    int n = g_plist_n, i = g_plist_idx;
+    core_plist_unlock();
+    /* un tour complet au plus : une liste entièrement illisible ne doit
+     * pas boucler */
+    for (int tries = 0; tries < n; tries++) {
+        i = i - 1 < 0 ? n - 1 : i - 1;
+        if (play_index_nav(i) == 0) break;
     }
+    LeaveCriticalSection(&g_nav_cs);
 }

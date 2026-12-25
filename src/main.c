@@ -25,6 +25,7 @@
 
 #include "player.h"
 #include "client_core.h"
+#include "../examples/http_util.h"
 #include "stream_player.h"
 #include "svc.h"
 #include "repo.h"
@@ -3195,37 +3196,22 @@ static void now_resend_playlist(void)
 {
     if (g_plist_n <= 0 || g_plist_idx < 0 || g_plist_idx >= g_plist_n)
         return;
-    int cap = 64;
-    for (int i = 0; i < g_plist_n; i++)
-        cap += (int)wcslen(g_plist[i]) + 96;
-    char* items = (char*)malloc((size_t)cap + 64);
-    if (!items) return;
-    int o = 0;
-    items[o++] = '[';
+    http_buf b = { 0 };
+    http_buf_printf(&b, "{\"cmd\":\"playlist\",\"start\":%d,\"items\":[",
+                    g_plist_idx);
     for (int i = 0; i < g_plist_n; i++) {
-        char u[MAX_PATH * 4], t[MAX_PATH * 4];
+        char u[MAX_PATH * 6], t[MAX_PATH * 6] = "";
         wide_to_utf8(g_plist[i], u, sizeof(u));
-        if (i > 0) items[o++] = ',';
-        if (g_plist_title[i] && g_plist_title[i][0]) {
-            wide_to_utf8(g_plist_title[i], t, sizeof(t));
-            o += snprintf(items + o, cap - o, "{\"url\":\"%s\",\"title\":\"%s\"}",
-                          u, t);
-        } else {
-            o += snprintf(items + o, cap - o, "\"%s\"", u);
-        }
+        if (g_plist_title[i]) wide_to_utf8(g_plist_title[i], t, sizeof(t));
+        http_buf_printf(&b, "%s{\"url\":", i ? "," : "");
+        http_buf_json(&b, u);
+        http_buf_printf(&b, ",\"title\":");
+        http_buf_json(&b, t);
+        http_buf_add(&b, "}", 1);
     }
-    items[o++] = ']';
-    items[o] = 0;
-    char* body = (char*)malloc((size_t)cap + 128);
-    if (body) {
-        snprintf(body, (size_t)cap + 128,
-                 "{\"cmd\":\"playlist\",\"items\":%s,\"start\":%d}",
-                 items, g_plist_idx);
-        extern void cc_cmd_raw(const char* b);
-        cc_cmd_raw(body);
-        free(body);
-    }
-    free(items);
+    http_buf_printf(&b, "]}");
+    if (!b.oom) cc_cmd_raw(b.p);
+    free(b.p);
 }
 
 /* le moteur répond mais avec des plugins obsolètes (le service Windows
@@ -4223,7 +4209,7 @@ static INT_PTR CALLBACK podcast_dlg_proc(HWND h, UINT m, WPARAM w, LPARAM l)
                 pod_refresh(h);
             }
         } else if (LOWORD(w) == IDC_POD_REFRESH) {
-            podcast_http("POST", "/refresh", NULL, NULL);
+            podcast_http("POST", "/refresh", "{}", NULL);
             pod_refresh(h);
         } else if (LOWORD(w) == IDC_POD_PLAY) {
             /* Playlist : remplit la playlist du podcast, ferme le

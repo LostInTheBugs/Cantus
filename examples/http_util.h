@@ -13,6 +13,7 @@
 
 #include <winsock2.h>
 #include <windows.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -76,7 +77,9 @@ static inline void http_response_len(SOCKET c, int code, const char* type,
         "HTTP/1.1 %d %s\r\nContent-Type: %s\r\n"
         "Content-Length: %d\r\nConnection: close\r\n\r\n",
         code, code == 200 ? "OK" :
-              code == 403 ? "Forbidden" : "Not Found",
+              code == 400 ? "Bad Request" :
+              code == 403 ? "Forbidden" :
+              code == 404 ? "Not Found" : "Error",
         type ? type : "application/json", body_len);
     if (hl < 0) hl = 0;
     if (hl >= (int)sizeof(hdr)) hl = (int)sizeof(hdr) - 1;
@@ -164,6 +167,69 @@ static inline int http_header(const char* req, const char* name,
         return 1;
     }
     return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Tampon extensible : remplace les snprintf(buf + n, taille - n) dont  */
+/* le cumul peut dépasser la fin du tampon.                            */
+/* ------------------------------------------------------------------ */
+typedef struct {
+    char*  p;      /* toujours terminé par \0 dès le premier ajout */
+    size_t len, cap;
+    int    oom;
+} http_buf;
+
+static inline int http_buf_reserve(http_buf* b, size_t extra)
+{
+    if (b->oom) return 0;
+    if (b->len + extra + 1 > b->cap) {
+        size_t nc = (b->len + extra + 1) * 2;
+        if (nc < 1024) nc = 1024;
+        char* np = (char*)realloc(b->p, nc);
+        if (!np) { b->oom = 1; return 0; }
+        b->p = np;
+        b->cap = nc;
+    }
+    return 1;
+}
+
+static inline void http_buf_add(http_buf* b, const char* data, size_t n)
+{
+    if (!http_buf_reserve(b, n)) return;
+    memcpy(b->p + b->len, data, n);
+    b->len += n;
+    b->p[b->len] = 0;
+}
+
+static inline void http_buf_printf(http_buf* b, const char* fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    int n = _vscprintf(fmt, ap);
+    va_end(ap);
+    if (n < 0 || !http_buf_reserve(b, (size_t)n)) return;
+    va_start(ap, fmt);
+    vsnprintf(b->p + b->len, (size_t)n + 1, fmt, ap);
+    va_end(ap);
+    b->len += (size_t)n;
+}
+
+/* Ajoute une chaîne JSON complète, guillemets compris. */
+static inline void http_buf_json(http_buf* b, const char* s)
+{
+    http_buf_add(b, "\"", 1);
+    for (; s && *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c == '"' || c == '\\') {
+            char e[2] = { '\\', (char)c };
+            http_buf_add(b, e, 2);
+        } else if (c < 0x20) {
+            http_buf_printf(b, "\\u%04x", c);
+        } else {
+            http_buf_add(b, s, 1);
+        }
+    }
+    http_buf_add(b, "\"", 1);
 }
 
 #endif /* MP_HTTP_UTIL_H */

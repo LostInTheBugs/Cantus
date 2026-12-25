@@ -22,6 +22,7 @@
 #include "../plugin_loader.h"
 #include "../player.h"
 #include "../config.h"
+#include "../json_mini.h"
 #include "core_playlist.h"
 #include "../../examples/http_util.h"
 
@@ -88,50 +89,24 @@ static void build_state(char* out, int cap)
     snprintf(out, (size_t)cap,
         "{\"state\":%d,\"pos\":%.3f,\"dur\":%.3f,\"idx\":%d,\"count\":%d,"
         "\"speed\":%.2f,\"shuffle\":%d,\"name\":\"%s\",\"title\":\"%s\","
-        "\"artist\":\"%s\",\"album\":\"%s\",\"year\":\"%s\",\"items\":%d}",
+        "\"artist\":\"%s\",\"album\":\"%s\",\"year\":\"%s\",\"items\":%d,\"rev\":%ld}",
         (int)mp_get_state(), mp_get_position(), mp_get_duration(),
         idx, count, mp_get_speed(), shuffle,
-        ename, etitle, eartist, ealbum, eyear, count);
+        ename, etitle, eartist, ealbum, eyear, count,
+        core_plist_revision());
 }
 
 /* ------------------------------------------------------------------ */
 /* POST /api/cmd — commandes                                           */
 /* ------------------------------------------------------------------ */
-static const char* json_str(const char* body, const char* key,
-                            char* out, int outsz)
+static void json_str(const char* body, const char* key, char* out, size_t cap)
 {
-    char pat[64];
-    snprintf(pat, sizeof(pat), "\"%s\"", key);
-    const char* p = strstr(body, pat);
-    if (!p) return NULL;
-    p += strlen(pat);
-    while (*p == ' ' || *p == '\t') p++;
-    if (*p != ':') return NULL;
-    p++;
-    while (*p == ' ' || *p == '\t') p++;
-    if (*p != '"') return NULL;
-    p++;
-    const char* e = strchr(p, '"');
-    if (!e) return NULL;
-    int n = (int)(e - p);
-    if (n >= outsz) n = outsz - 1;
-    memcpy(out, p, (size_t)n);
-    out[n] = 0;
-    return out;
+    json_string(json_get(body, key), out, cap);
 }
 
 static double json_num(const char* body, const char* key, double def)
 {
-    char pat[64];
-    snprintf(pat, sizeof(pat), "\"%s\"", key);
-    const char* p = strstr(body, pat);
-    if (!p) return def;
-    p += strlen(pat);
-    while (*p == ' ' || *p == '\t') p++;
-    if (*p != ':') return def;
-    p++;
-    while (*p == ' ' || *p == '\t') p++;
-    return atof(p);
+    return json_number(json_get(body, key), def);
 }
 
 static void handle_cmd(SOCKET c, const char* body)
@@ -154,10 +129,8 @@ static void handle_cmd(SOCKET c, const char* body)
     } else if (!strcmp(cmd, "stop")) {
         mp_stop();
     } else if (!strcmp(cmd, "next")) {
-        /* hors verrou : core_plist_next appelle mp_open */
         core_plist_next();
     } else if (!strcmp(cmd, "prev")) {
-        /* hors verrou : core_plist_prev appelle mp_open */
         core_plist_prev();
     } else if (!strcmp(cmd, "shuffle")) {
         core_plist_lock();
@@ -186,12 +159,7 @@ static void handle_cmd(SOCKET c, const char* body)
         float v = (float)json_num(body, "value", 1.0);
         if (v >= 0.0f && v <= 1.0f) mp_set_volume(v);
     } else if (!strcmp(cmd, "playidx")) {
-        /* PAS de verrou pendant mp_open : le décodeur attend ce verrou
-         * à la fin d'un morceau (enchaînement) → deadlock sinon */
-        core_plist_lock();
-        int pi = (int)json_num(body, "value", 0.0);
-        core_plist_unlock();
-        core_plist_play_index(pi);
+        core_plist_play_index((int)json_num(body, "value", 0.0));
     } else if (!strcmp(cmd, "open")) {
         char path[MAX_PATH * 2] = "";
         json_str(body, "path", path, sizeof(path));
@@ -201,100 +169,43 @@ static void handle_cmd(SOCKET c, const char* body)
             DWORD attr = GetFileAttributesW(wp);
             if (attr != INVALID_FILE_ATTRIBUTES &&
                 (attr & FILE_ATTRIBUTE_DIRECTORY)) {
-                /* scan sous verrou, lecture (mp_open) après libération */
-                core_plist_lock();
                 core_plist_open_folder(wp);
-                core_plist_unlock();
             } else {
-                mp_open(path);
+                core_plist_open_file(path);
             }
         }
     } else if (!strcmp(cmd, "playlist")) {
         /* {"items":["url1","url2",...],"start":N} : remplace la
          * playlist par ces éléments et lance l'élément start */
-        const char* ob = strstr(body, "\"items\"");
-        if (ob) {
-            /* tolère les espaces : "items": [ ... ou "items":[...] */
-            const char* br = strchr(ob + 7, '[');
-            if (br) {
-                const char* cb = strchr(br + 1, ']');
-                if (cb) {
-                    int il = (int)(cb - (br + 1));
-                    char* items = (char*)malloc((size_t)il + 1);
-                    if (!items) {
-                        http_response(c, 500, "application/json",
-                                      "{\"error\":\"oom\"}");
-                        return;
-                    }
-                    memcpy(items, br + 1, il);
-                    items[il] = 0;
-                    core_plist_lock();
-                    core_plist_clear();
-                    const char* p = items;
-                    int n = 0;
-                    while (n < 4096 && (p = strchr(p, '{')) != NULL) {
-                        /* objet {"url":"...","title":"..."} */
-                        const char* end = strchr(p, '}');
-                        if (!end) break;
-                        char obj[8192];
-                        int ol = (int)(end - p + 1);
-                        if (ol > (int)sizeof(obj) - 1)
-                            ol = (int)sizeof(obj) - 1;
-                        memcpy(obj, p, ol);
-                        obj[ol] = 0;
-                        char u[MAX_PATH * 2] = "", t[MAX_PATH * 2] = "";
-                        const char* uq = strstr(obj, "url");
-                        if (uq && (uq = strchr(uq, ':'))) {
-                            uq++;
-                            while (*uq == ' ' || *uq == '\t') uq++;
-                            if (*uq == '"') uq++;
-                            const char* ue = strchr(uq, '"');
-                            if (ue) {
-                                int ul = (int)(ue - uq);
-                                if (ul > (int)sizeof(u) - 1)
-                                    ul = (int)sizeof(u) - 1;
-                                memcpy(u, uq, ul);
-                                u[ul] = 0;
-                            }
-                        }
-                        const char* tq = strstr(obj, "title");
-                        if (tq && (tq = strchr(tq, ':'))) {
-                            tq++;
-                            while (*tq == ' ' || *tq == '\t') tq++;
-                            if (*tq == '"') tq++;
-                            const char* te = strchr(tq, '"');
-                            if (te) {
-                                int tl = (int)(te - tq);
-                                if (tl > (int)sizeof(t) - 1)
-                                    tl = (int)sizeof(t) - 1;
-                                memcpy(t, tq, tl);
-                                t[tl] = 0;
-                            }
-                        }
-                        wchar_t wu[MAX_PATH * 2], wt[MAX_PATH * 2];
-                        MultiByteToWideChar(CP_UTF8, 0, u, -1, wu,
-                                            MAX_PATH * 2);
-                        MultiByteToWideChar(CP_UTF8, 0, t, -1, wt,
-                                            MAX_PATH * 2);
-                        core_plist_add2(wu, wt);
-                        n++;
-                        p = end + 1;
-                    }
-                    int start = 0;
-                    char st[16] = "";
-                    json_str(body, "start", st, sizeof(st));
-                    if (st[0]) start = atoi(st);
-                    /* "play":0 → remplit la playlist sans lancer la
-                     * lecture (bouton « Playlist » du dialogue Podcasts) */
-                    int play = 1;
-                    char pl[8] = "";
-                    json_str(body, "play", pl, sizeof(pl));
-                    if (pl[0]) play = atoi(pl);
-                    core_plist_unlock();
-                    free(items);
-                    if (n > 0 && play) core_plist_play_index(start);
+        const char* items = json_get(body, "items");
+        if (items && *items == '[') {
+            int start = (int)json_num(body, "start", 0);
+            /* "play":0 → remplit la playlist sans lancer la lecture
+             * (bouton « Playlist » du dialogue Podcasts) */
+            int play = (int)json_num(body, "play", 1);
+            int n = 0;
+            core_plist_replace_begin();
+            for (const char* v = json_first(items);
+                 v && n < PLAYLIST_MAX; v = json_next(v)) {
+                /* élément : "url" ou {"url":"...","title":"..."} */
+                char u[MAX_PATH * 4] = "", t[MAX_PATH * 2] = "";
+                if (*v == '{') {
+                    json_str(v, "url", u, sizeof(u));
+                    json_str(v, "title", t, sizeof(t));
+                } else {
+                    json_string(v, u, sizeof(u));
                 }
+                wchar_t wu[MAX_PATH * 4], wt[MAX_PATH * 2];
+                if (!u[0] ||
+                    !MultiByteToWideChar(CP_UTF8, 0, u, -1, wu, MAX_PATH * 4))
+                    continue;
+                if (!MultiByteToWideChar(CP_UTF8, 0, t, -1, wt, MAX_PATH * 2))
+                    wt[0] = 0;
+                core_plist_add2(wu, wt);
+                n++;
             }
+            if (start < 0 || start >= n) start = 0;
+            core_plist_replace_end(n > 0 && play ? start : -1);
         }
     } else if (!strcmp(cmd, "shutdown")) {
         /* le client ferme le moteur */
@@ -369,46 +280,36 @@ static DWORD WINAPI client_thread(LPVOID arg)
     if (!strcmp(method, "GET") && !strcmp(path, "/health")) {
         http_response(c, 200, "text/plain", "ok");
     } else if (!strcmp(method, "GET") && !strcmp(path, "/api/state")) {
-        char js[2048];
+        char js[4096];
         build_state(js, sizeof(js));
         http_response(c, 200, "application/json", js);
     } else if (!strcmp(method, "GET") && !strcmp(path, "/api/plist")) {
-        char* js = (char*)malloc(PLAYLIST_MAX * (MAX_PATH * 4 + 64));
-        if (js) {
-            char* p = js;
-            int left = PLAYLIST_MAX * (MAX_PATH * 4 + 64);
-            int n = snprintf(p, (size_t)left, "{\"items\":[");
-            p += n; left -= n;
-            core_plist_lock();
-            for (int i = 0; i < g_plist_n && left > 128; i++) {
-                char esc[MAX_PATH * 2];
-                char utf8[MAX_PATH * 3];
-                WideCharToMultiByte(CP_UTF8, 0, g_plist[i], -1,
-                                    utf8, sizeof(utf8), NULL, NULL);
-                json_escape(utf8, esc, sizeof(esc));
-                n = snprintf(p, (size_t)left, "%s\"%s\"",
-                             i ? "," : "", esc);
-                p += n; left -= n;
-            }
-            /* titres d'épisodes (podcasts) */
-            n = snprintf(p, (size_t)left, "],\"titles\":[");
-            p += n; left -= n;
-            for (int i = 0; i < g_plist_n && left > 128; i++) {
-                if (!g_plist_title[i]) continue;
-                char esc[MAX_PATH * 2];
-                char utf8[MAX_PATH * 3];
+        http_buf b = { 0 };
+        char utf8[MAX_PATH * 6];
+        core_plist_lock();
+        http_buf_printf(&b, "{\"rev\":%ld,\"items\":[", core_plist_revision());
+        for (int i = 0; i < g_plist_n; i++) {
+            WideCharToMultiByte(CP_UTF8, 0, g_plist[i], -1,
+                                utf8, sizeof(utf8), NULL, NULL);
+            if (i) http_buf_add(&b, ",", 1);
+            http_buf_json(&b, utf8);
+        }
+        /* titres d'épisodes (podcasts) : un par élément, "" si aucun,
+         * pour que les deux tableaux se correspondent */
+        http_buf_printf(&b, "],\"titles\":[");
+        for (int i = 0; i < g_plist_n; i++) {
+            utf8[0] = 0;
+            if (g_plist_title[i])
                 WideCharToMultiByte(CP_UTF8, 0, g_plist_title[i], -1,
                                     utf8, sizeof(utf8), NULL, NULL);
-                json_escape(utf8, esc, sizeof(esc));
-                n = snprintf(p, (size_t)left, "%s\"%s\"",
-                             i ? "," : "", esc);
-                p += n; left -= n;
-            }
-            core_plist_unlock();
-            snprintf(p, (size_t)left, "]}");
-            http_response(c, 200, "application/json", js);
-            free(js);
+            if (i) http_buf_add(&b, ",", 1);
+            http_buf_json(&b, utf8);
         }
+        core_plist_unlock();
+        http_buf_printf(&b, "]}");
+        if (!b.oom)
+            http_response_len(c, 200, "application/json", b.p, (int)b.len);
+        free(b.p);
     } else if (!strcmp(method, "GET") && !strcmp(path, "/api/cover")) {
         const char* fn = mp_get_file_name();
         if (fn) {
@@ -417,6 +318,7 @@ static DWORD WINAPI client_thread(LPVOID arg)
             if (img && len > 0) {
                 http_response_len(c, 200, "image/jpeg",
                                   (const char*)img, (int)len);
+                free(req);
                 closesocket(c);
                 return 0;
             }
@@ -466,32 +368,23 @@ static DWORD WINAPI client_thread(LPVOID arg)
     } else if (!strcmp(method, "GET") && !strcmp(path, "/stream")) {
         stream_loop(c);
     } else if (!strcmp(method, "POST") && !strcmp(path, "/api/config")) {
-        /* corps : "web_enabled=1&web_port=8000&web_ips=..." */
         const char* body = strstr(req, "\r\n\r\n");
         body = body ? body + 4 : "";
-        const char* p;
-        if ((p = strstr(body, "web_enabled=")) != NULL)
-            g_cfg.web_enabled = atoi(p + 12);
-        if ((p = strstr(body, "web_port=")) != NULL)
-            g_cfg.web_port = atoi(p + 9);
-        if ((p = strstr(body, "web_ips=")) != NULL) {
-            p += 8;
-            const char* e = strchr(p, '&');
-            size_t n = e ? (size_t)(e - p) : strlen(p);
-            if (n >= sizeof(g_cfg.web_ips)) n = sizeof(g_cfg.web_ips) - 1;
-            memcpy(g_cfg.web_ips, p, n);
-            g_cfg.web_ips[n] = 0;
+        if (!http_post_is_json(req)) {
+            http_response(c, 403, "text/plain", "forbidden");
+        } else {
+            /* seuls les champs présents changent */
+            g_cfg.web_enabled =
+                (int)json_num(body, "web_enabled", g_cfg.web_enabled);
+            g_cfg.web_port = (int)json_num(body, "web_port", g_cfg.web_port);
+            if (json_get(body, "web_ips"))
+                json_str(body, "web_ips", g_cfg.web_ips, sizeof(g_cfg.web_ips));
+            if (json_get(body, "log_level"))
+                core_set_log_level((int)json_num(body, "log_level", 2));
+            /* applique à chaud */
+            mp_plugins_service(MP_SERVICE_WEB_APPLY, NULL);
+            http_response(c, 200, "application/json", "{\"status\":\"ok\"}");
         }
-        /* niveau de journalisation (formulaire ou JSON) */
-        if ((p = strstr(body, "log_level=")) != NULL)
-            core_set_log_level(atoi(p + 10));
-        else if ((p = strstr(body, "\"log_level\"")) != NULL) {
-            p = strchr(p, ':');
-            if (p) core_set_log_level(atoi(p + 1));
-        }
-        /* applique à chaud */
-        mp_plugins_service(MP_SERVICE_WEB_APPLY, NULL);
-        http_response(c, 200, "application/json", "{\"status\":\"ok\"}");
     } else if (!strcmp(method, "POST") && !strcmp(path, "/api/plugins/del")) {
         /* décharge et supprime un plugin du moteur (Settings ▸ Plugins…
          * ▸ Delete). Les plugins essentiels sont protégés. */
