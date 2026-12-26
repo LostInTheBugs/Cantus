@@ -2,7 +2,7 @@
 
 All notable changes to Cantus are documented in this file.
 
-## [Unreleased]
+## [2026.12.001] — 2026-12-26 — Playback, podcasts and web remote fixed, verified updates
 
 ### Fixed
 - **Damaged MP3 files no longer freeze playback**: unreadable parts are
