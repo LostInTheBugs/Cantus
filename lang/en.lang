@@ -84,6 +84,8 @@ web_dlg_title=Web server
 web_enable=Enable web server (remote control)
 web_port=Port:
 web_audio_out=Audio output:
+web_code=Access code (letters and digits, empty = none):
+web_code_err=The access code can only contain letters A-Z and digits.
 web_listen=Listen on:
 web_pc=This computer
 web_phone=Phone

@@ -36,7 +36,14 @@ static HPEN   g_grid_pen;
 
 /* ------------------------------------------------------------------ */
 static const char* name(void)        { return "3D Isometric"; }
-static const char* version(void)     { return "0.4.0"; }
+static const char* version(void)
+{
+#ifdef MP_BUILD_VERSION
+    return MP_BUILD_VERSION;
+#else
+    return "1.0";
+#endif
+}
 static const char* description(void) { return "Paysage de barres 3D en perspective (style GLBars)"; }
 static unsigned type(void)           { return MP_PLUGIN_VISUAL; }
 

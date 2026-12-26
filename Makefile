@@ -227,6 +227,9 @@ test: all core plugins-examples test-samples
 test-engine: all core plugins-examples
 	@mkdir -p build
 	cc -Wall -Wextra -o build/json_test tests/json_test.c && build/json_test
+	$(CC) -O2 -municode -static -o build/fake_tools.exe tests/fake_tools.c
+	$(CC) $(CFLAGS) -o build/update_test.exe tests/update_test.c src/config.c -static $(LDFLAGS)
+	python3 tests/update_test.py build/update_test.exe $(WINE)
 	python3 tests/engine_test.py bin $(WINE)
 
 # ----------------------------------------------------------------------

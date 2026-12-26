@@ -14,6 +14,7 @@
 #include <string.h>
 
 #include "client_core.h"
+#include "config.h"
 #include "json_mini.h"
 #include "svc.h"
 /* playlist locale du client (cache de /api/plist) */
@@ -38,6 +39,12 @@ typedef struct {
     size_t len;
 } http_resp;
 
+/* Fixé par cc_start : un port changé dans les réglages ne vaut qu'au
+ * prochain démarrage du moteur. */
+static int g_port = CC_DEFAULT_PORT;
+
+int cc_port(void) { return g_port; }
+
 static http_resp cc_http2(const char* method, const char* path,
                           const char* body)
 {
@@ -49,9 +56,7 @@ static http_resp cc_http2(const char* method, const char* path,
     InternetSetOption(inet, INTERNET_OPTION_CONNECT_TIMEOUT, &to, sizeof(to));
     InternetSetOption(inet, INTERNET_OPTION_RECEIVE_TIMEOUT, &to, sizeof(to));
 
-    char host[64];
-    snprintf(host, sizeof(host), "127.0.0.1:%d", CC_PORT);
-    HINTERNET conn = InternetConnectA(inet, "127.0.0.1", (INTERNET_PORT)CC_PORT,
+    HINTERNET conn = InternetConnectA(inet, "127.0.0.1", (INTERNET_PORT)cc_port(),
                                       NULL, NULL, INTERNET_SERVICE_HTTP, 0, 0);
     if (conn) {
         HINTERNET h = HttpOpenRequestA(conn, method, path, NULL, NULL, NULL,
@@ -92,11 +97,13 @@ static http_resp cc_http2(const char* method, const char* path,
  * config.yml de lui-même). */
 void cc_push_web_config(int enabled, int port, const char* ips)
 {
-    /* ips : adresses séparées par « ; » (aucun caractère à échapper) */
-    char body[1024];
+    /* ips : adresses séparées par « ; », code : lettres et chiffres
+     * (aucun caractère à échapper) */
+    char body[1400];
     snprintf(body, sizeof(body),
-             "{\"web_enabled\":%d,\"web_port\":%d,\"web_ips\":\"%s\"}",
-             enabled ? 1 : 0, port, ips ? ips : "");
+             "{\"web_enabled\":%d,\"web_port\":%d,\"web_ips\":\"%s\","
+             "\"web_code\":\"%s\"}",
+             enabled ? 1 : 0, port, ips ? ips : "", g_cfg.web_code);
     http_resp r = cc_http2("POST", "/api/config", body);
     free(r.body);
 }
@@ -124,6 +131,15 @@ int cc_start(void)
 {
     if (InterlockedCompareExchange(&g_started, 1, 0) == 1)
         return cc_ping() ? 0 : -1;
+
+    g_port = g_cfg.svc_rest_port > 0 ? g_cfg.svc_rest_port : CC_DEFAULT_PORT;
+    if (g_port != CC_DEFAULT_PORT && !cc_ping()) {
+        /* moteur déjà lancé (service) avant le changement de port ? */
+        int want = g_port;
+        g_port = CC_DEFAULT_PORT;
+        if (cc_ping()) return 0;
+        g_port = want;
+    }
 
     if (!cc_ping()) {
         /* mode service : le moteur tourne déjà comme service Windows :
@@ -289,6 +305,11 @@ void cc_poll(void)
         }
     }
     free(r.body);
+}
+
+char* cc_http(const char* method, const char* path, const char* body)
+{
+    return cc_http2(method, path, body).body;
 }
 
 const cc_state_t* cc_state(void) { return &g_cc; }

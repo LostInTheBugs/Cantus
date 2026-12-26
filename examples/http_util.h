@@ -78,6 +78,7 @@ static inline void http_response_len(SOCKET c, int code, const char* type,
         "Content-Length: %d\r\nConnection: close\r\n\r\n",
         code, code == 200 ? "OK" :
               code == 400 ? "Bad Request" :
+              code == 401 ? "Unauthorized" :
               code == 403 ? "Forbidden" :
               code == 404 ? "Not Found" : "Error",
         type ? type : "application/json", body_len);

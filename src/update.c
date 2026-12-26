@@ -12,21 +12,31 @@
 #include <time.h>
 #include "update.h"
 #include "client_core.h"
+#include "http_fetch.h"
+#include "json_mini.h"
+#include "sha256.h"
 
 #ifndef MP_VERSION
 #define MP_VERSION "0.0.0"
 #endif
 
-#define UPDATE_URL L"https://api.github.com/repos/LostInTheBugs/Cantus/releases/latest"
-#define DL_URL     L"https://github.com/LostInTheBugs/Cantus/releases/latest"
+/* remplaçables par les tests (tests/update_test.c) */
+#ifndef API_RELEASES
+#define API_RELEASES L"https://api.github.com/repos/LostInTheBugs/Cantus/releases"
+#endif
+#ifndef DOWNLOADS
+#define DOWNLOADS L"https://github.com/LostInTheBugs/Cantus/releases/download"
+#endif
 
 static char          g_latest[32];
+static char*         g_notes = NULL; /* notes des versions à venir (UTF-8) */
 static volatile LONG g_checking = 0;
 static int           g_mode = -1;   /* cache : 0 désactivé, 1 auto, 2 manuel, 3 autonome */
 static int           g_type = -1;   /* 0 toutes, 1 correctives (-cX) */
 static int           g_lag = -1;    /* jours : 0, 1, 7, 30 */
 static int           g_plugins = -1; /* 0 seul, 1 plugins avec le programme */
 static int           g_channel = -1; /* 0 release (stable), 1 pre-release (test) */
+static int           g_interval = -1; /* minutes entre deux vérifications ; 0 = au démarrage seulement */
 
 /* ------------------------------------------------------------------ */
 /* Comparaison de versions "AAAA.MM.NNN[-cX][-pre]"                     */
@@ -99,9 +109,9 @@ static void cfg_save(void)
     appdata_path(path, MAX_PATH, L"\\upd.txt");
     FILE* f = _wfopen(path, L"wb");
     if (f) {
-        fprintf(f, "mode=%d\ntype=%d\nlag=%d\nplugins=%d\nchannel=%d\n",
+        fprintf(f, "mode=%d\ntype=%d\nlag=%d\nplugins=%d\nchannel=%d\ninterval=%d\n",
                 g_mode, g_type, g_lag, g_plugins > 0 ? 1 : 0,
-                g_channel > 0 ? 1 : 0);
+                g_channel > 0 ? 1 : 0, g_interval);
         fclose(f);
     }
 }
@@ -116,6 +126,7 @@ static void cfg_load(void)
     g_lag = 7;                     /* défaut : 1 semaine */
     g_plugins = 1;                 /* défaut : plugins avec le programme */
     g_channel = 0;                 /* défaut : release (stable) */
+    g_interval = 60;               /* défaut : toutes les heures */
     if (f) {
         char buf[128] = "";
         size_t n = fread(buf, 1, sizeof(buf) - 1, f);
@@ -127,6 +138,8 @@ static void cfg_load(void)
         if ((p = strstr(buf, "lag=")))  g_lag  = atoi(p + 4);
         if ((p = strstr(buf, "plugins="))) g_plugins = atoi(p + 8);
         if ((p = strstr(buf, "channel="))) g_channel = atoi(p + 8);
+        if ((p = strstr(buf, "interval="))) g_interval = atoi(p + 9);
+        if (g_interval < 0) g_interval = 60;
         if (!strstr(buf, "mode=")) {
             /* ancien format : un seul caractère '0'/'1'/'2' */
             int c = buf[0];
@@ -184,6 +197,19 @@ void mp_update_set_channel(int ch)
     cfg_save();
 }
 
+int mp_update_get_interval(void)
+{
+    if (g_interval < 0) cfg_load();
+    return g_interval;
+}
+
+void mp_update_set_interval(int minutes)
+{
+    if (minutes < 0) minutes = 0;
+    g_interval = minutes;
+    cfg_save();
+}
+
 int mp_update_get_lag(void)
 {
     if (g_lag < 0) cfg_load();
@@ -238,60 +264,56 @@ void mp_update_skip(const char* ver)
     }
 }
 
-/* Télécharge le zip d'une release GitHub vers out_path. */
+/* Taille et empreinte SHA-256 publiées par GitHub pour un fichier d'une
+ * release. Retourne 0 si les deux sont connues. */
+static int release_asset(const char* tag, const char* name,
+                         double* size, char sha[65])
+{
+    wchar_t url[256];
+    swprintf(url, 256, API_RELEASES L"/tags/%hs", tag);
+    char* json = NULL;
+    size_t len = 0;
+    if (http_fetch(url, 15000, &json, &len) != 0) return -1;
+    int rc = -1;
+    for (const char* a = json_first(json_get(json, "assets")); a;
+         a = json_next(a)) {
+        char n[128], digest[128];
+        json_string(json_get(a, "name"), n, sizeof(n));
+        if (strcmp(n, name) != 0) continue;
+        json_string(json_get(a, "digest"), digest, sizeof(digest));
+        *size = json_number(json_get(a, "size"), -1);
+        if (!strncmp(digest, "sha256:", 7) && strlen(digest) == 7 + 64) {
+            memcpy(sha, digest + 7, 65);
+            rc = 0;
+        }
+        break;
+    }
+    free(json);
+    return rc;
+}
+
+/* Télécharge le zip d'une release GitHub vers out_path. Le fichier n'est
+ * écrit que s'il correspond exactement à celui qui a été publié (taille
+ * et SHA-256) : une archive tronquée ou altérée n'est jamais déployée. */
 int mp_update_download(const char* tag, const wchar_t* out_path)
 {
+    char name[96], want[65], got[65];
+    double size = -1;
+    snprintf(name, sizeof(name), "Cantus-%s-win64.zip", tag);
+    if (release_asset(tag, name, &size, want) != 0) return -1;
+
     wchar_t url[512];
     swprintf(url, 512,
-        L"https://github.com/LostInTheBugs/Cantus/releases/download/"
-        L"%hs/Cantus-%hs-win64.zip", tag, tag);
-    HINTERNET inet = InternetOpenW(L"Cantus-Updater/1.0",
-                                   INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
-    if (!inet) return -1;
-    DWORD to = 60000;
-    InternetSetOptionW(inet, INTERNET_OPTION_CONNECT_TIMEOUT, &to, sizeof(to));
-    InternetSetOptionW(inet, INTERNET_OPTION_RECEIVE_TIMEOUT, &to, sizeof(to));
-    HINTERNET url_h = InternetOpenUrlW(inet, url, NULL, 0,
-                                       INTERNET_FLAG_RELOAD |
-                                       INTERNET_FLAG_NO_CACHE_WRITE, 0);
+        DOWNLOADS L"/%hs/%hs",
+        tag, name);
+    char* body = NULL;
+    size_t len = 0;
+    if (http_fetch(url, 60000, &body, &len) != 0) return -1;
     int rc = -1;
-    if (url_h) {
-        HANDLE out = CreateFileW(out_path, GENERIC_WRITE, 0, NULL,
-                                 CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-        if (out != INVALID_HANDLE_VALUE) {
-            char buf[16384];
-            DWORD rd = 0;
-            DWORD total = 0;
-            rc = 0;
-            while (InternetReadFile(url_h, buf, sizeof(buf), &rd) && rd > 0) {
-                DWORD wr = 0;
-                WriteFile(out, buf, rd, &wr, NULL);
-                total += rd;
-            }
-            CloseHandle(out);
-            /* un zip valide fait ~40 Mo : une réponse plus petite est
-             * une erreur (404, page HTML…) → on ne déploie pas */
-            if (total < (1u << 20)) rc = -1;
-            /* le magic "PK" doit ouvrir le fichier : sinon ce n'est pas
-             * un zip (page d'erreur, HTML…) */
-            if (rc == 0) {
-                HANDLE chk = CreateFileW(out_path, GENERIC_READ, 0, NULL,
-                                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
-                                         NULL);
-                if (chk != INVALID_HANDLE_VALUE) {
-                    unsigned char magic[2] = { 0, 0 };
-                    DWORD rd = 0;
-                    ReadFile(chk, magic, 2, &rd, NULL);
-                    CloseHandle(chk);
-                    if (magic[0] != 'P' || magic[1] != 'K') rc = -1;
-                } else {
-                    rc = -1;
-                }
-            }
-        }
-        InternetCloseHandle(url_h);
-    }
-    InternetCloseHandle(inet);
+    if ((double)len == size && sha256_hex(body, len, got) == 0 &&
+        !_stricmp(got, want))
+        rc = file_install(out_path, body, len, 0);
+    free(body);
     return rc;
 }
 
@@ -329,14 +351,37 @@ static time_t parse_iso8601(const char* s)
     return _mkgmtime(&t);
 }
 
-static int update_in_lag(const char* json, int lag_days)
+static int update_in_lag(const char* published_at, int lag_days)
 {
     if (lag_days <= 0) return 0;
-    const char* pa = strstr(json, "\"published_at\":\"");
-    if (!pa) return 0;
-    time_t rel = parse_iso8601(pa + 16);
+    time_t rel = parse_iso8601(published_at);
     if (rel <= 0) return 0;
     return (time(NULL) - rel) < (time_t)lag_days * 86400;
+}
+
+/* Ajoute "── version ──\r\nnotes\r\n\r\n" à *notes */
+static void notes_add(char** notes, size_t* n, const char* tag,
+                      const char* release)
+{
+    const char* v = json_get(release, "body");
+    /* un texte JSON décodé n'est jamais plus long que sa source ; un \n
+     * seul devient \r\n (champ d'édition Windows) */
+    const char* end = v ? json_skip(v) : NULL;
+    size_t cap = end ? (size_t)(end - v) + 1 : 1;
+    char* body = (char*)malloc(cap);
+    char* nb = (char*)realloc(*notes, *n + cap * 2 + strlen(tag) + 32);
+    if (nb) *notes = nb;
+    if (!body || !nb) { free(body); return; }
+    json_string(end ? v : NULL, body, cap);
+    *n += (size_t)sprintf(nb + *n, "=== %s ===\r\n", tag);
+    for (const char* p = body; *p; p++) {
+        if (*p == '\r') continue;
+        if (*p == '\n') nb[(*n)++] = '\r';
+        nb[(*n)++] = *p;
+    }
+    memcpy(nb + *n, "\r\n\r\n", 5);
+    *n += 4;
+    free(body);
 }
 
 static DWORD WINAPI upd_thread(LPVOID arg)
@@ -347,75 +392,53 @@ static DWORD WINAPI upd_thread(LPVOID arg)
     int  state = 2;                    /* erreur par défaut */
     g_latest[0] = 0;
 
-    HINTERNET inet = InternetOpenW(L"Cantus-Updater/1.0",
-                                   INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
-    if (inet) {
-        DWORD to = 10000;
-        InternetSetOptionW(inet, INTERNET_OPTION_CONNECT_TIMEOUT, &to, sizeof(to));
-        InternetSetOptionW(inet, INTERNET_OPTION_RECEIVE_TIMEOUT, &to, sizeof(to));
-
-        wchar_t check_url[256];
-        if (mp_update_get_channel() == 1) {
-            /* canal test : les 10 dernières releases — on retient la
-             * MEILLEURE version (le tri de l'API peut être incohérent
-             * pendant la propagation du cache CDN : une release neuve
-             * peut ne pas apparaître en tête) */
-            wcscpy(check_url,
-                   L"https://api.github.com/repos/LostInTheBugs/"
-                   L"Cantus/releases?per_page=10");
-        } else {
-            /* canal stable : la dernière release non-pre-release */
-            wcscpy(check_url, UPDATE_URL);
-        }
-        HINTERNET url = InternetOpenUrlW(inet, check_url, NULL, 0,
-                                         INTERNET_FLAG_RELOAD |
-                                         INTERNET_FLAG_NO_CACHE_WRITE |
-                                         INTERNET_FLAG_SECURE, 0);
-        if (url) {
-            /* 64 Ko : la réponse JSON de l'API GitHub (avec le
-             * tag_name en tête) ne doit jamais être tronquée */
-            char  buf[65536];
-            DWORD got = 0, total = 0;
-            while (total < (DWORD)sizeof(buf) - 1 &&
-                   InternetReadFile(url, buf + total,
-                                    (DWORD)sizeof(buf) - 1 - total, &got) && got > 0)
-                total += got;
-            InternetCloseHandle(url);
-
-            if (total > 0) {
-                buf[total] = 0;
-                /* scanne TOUTES les releases de la liste et retient la
-                 * meilleure version (le premier tag n'est pas forcément
-                 * le plus récent : le tri du CDN peut être incohérent) */
-                const char* p = buf;
-                g_latest[0] = 0;
-                while ((p = strstr(p, "\"tag_name\":\"")) != NULL) {
-                    p += 12;
-                    const char* e = strchr(p, '"');
-                    if (!e || e - p >= (int)sizeof(g_latest)) break;
-                    char tag[64];
-                    memcpy(tag, p, (size_t)(e - p));
-                    tag[e - p] = 0;
-                    p = e + 1;
-                    /* le premier tag est pris d'office (cmp_ver échoue
-                     * sur une chaîne vide), les suivants s'ils sont
-                     * meilleurs ; un tag plus long que g_latest est
-                     * invalide (les versions font ~14 caractères) */
-                    if ((!g_latest[0] || cmp_ver(g_latest, tag)) &&
-                        strlen(tag) < sizeof(g_latest))
-                        memcpy(g_latest, tag, strlen(tag) + 1);
-                }
-                if (g_latest[0]) {
-                    state = (cmp_ver(MP_VERSION, g_latest) &&
-                             !is_skipped(g_latest) &&
-                             update_allowed(g_latest)) ? 1 : 0;
-                    /* délai : ne pas signaler une release trop fraîche */
-                    if (state == 1 && update_in_lag(buf, mp_update_get_lag()))
-                        state = 0;
-                }
+    char* json = NULL;
+    size_t len = 0;
+    if (http_fetch(API_RELEASES L"?per_page=30", 15000, &json, &len) == 0) {
+        /* toute la liste est lue : le tri de GitHub n'est pas garanti
+         * juste après une publication */
+        char published[40] = "";
+        char* notes = NULL;
+        size_t nn = 0;
+        struct { char tag[32]; const char* json; } newer[30];
+        int nnew = 0;
+        for (const char* r = json_first(json); r; r = json_next(r)) {
+            char tag[32], date[40];
+            json_string(json_get(r, "tag_name"), tag, sizeof(tag));
+            json_string(json_get(r, "published_at"), date, sizeof(date));
+            /* canal stable : pas de pre-release */
+            if (!tag[0] || json_number(json_get(r, "draft"), 0) ||
+                (mp_update_get_channel() != 1 &&
+                 json_number(json_get(r, "prerelease"), 0)))
+                continue;
+            if (cmp_ver(MP_VERSION, tag) && nnew < 30) {
+                /* tri par insertion, de la plus récente à la plus ancienne */
+                int k = nnew++;
+                for (; k > 0 && cmp_ver(newer[k - 1].tag, tag); k--)
+                    newer[k] = newer[k - 1];
+                strcpy(newer[k].tag, tag);
+                newer[k].json = r;
+            }
+            if (!g_latest[0] || cmp_ver(g_latest, tag)) {
+                strcpy(g_latest, tag);
+                strcpy(published, date);
             }
         }
-        InternetCloseHandle(inet);
+        for (int i = 0; i < nnew; i++)
+            notes_add(&notes, &nn, newer[i].tag, newer[i].json);
+        /* lu par l'interface après MP_UPDATE_DONE seulement, et une seule
+         * vérification tourne à la fois */
+        free(g_notes);
+        g_notes = notes;
+        if (g_latest[0]) {
+            state = (cmp_ver(MP_VERSION, g_latest) &&
+                     !is_skipped(g_latest) &&
+                     update_allowed(g_latest)) ? 1 : 0;
+            /* délai : ne pas signaler une release trop fraîche */
+            if (state == 1 && update_in_lag(published, mp_update_get_lag()))
+                state = 0;
+        }
+        free(json);
     }
 
     InterlockedExchange(&g_checking, 0);
@@ -447,6 +470,7 @@ void mp_update_check_async(HWND hwnd, int manual)
 }
 
 const char* mp_update_latest(void) { return g_latest; }
+const char* mp_update_notes(void) { return g_notes ? g_notes : ""; }
 
 /* ------------------------------------------------------------------ */
 /* Mode autonome : télécharge, déploie via un script, relance          */

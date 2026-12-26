@@ -29,6 +29,10 @@ void mp_update_set_type(int type);
 /* Délai avant d'appliquer / de signaler une nouvelle version
  * (jours) : 0 = aucun, 1, 7, 30. Défaut : 7. */
 int  mp_update_get_lag(void);
+/* Minutes entre deux vérifications automatiques (0 = au démarrage
+ * seulement). Défaut : 60. */
+int  mp_update_get_interval(void);
+void mp_update_set_interval(int minutes);
 int  mp_update_get_plugins(void);
 void mp_update_set_plugins(int on);
 int  mp_update_get_channel(void);
@@ -43,12 +47,18 @@ void mp_update_set_auto(int on);
 /* Dernière version trouvée (valide après MP_UPDATE_DONE) */
 const char* mp_update_latest(void);
 
+/* Notes de toutes les versions plus récentes que celle-ci, de la plus
+ * récente à la plus ancienne (UTF-8, fins de ligne Windows). */
+const char* mp_update_notes(void);
+
 /* Ignore une version : elle ne sera plus proposée aux vérifications
  * suivantes (seules les versions postérieures le seront). */
 void mp_update_skip(const char* version);
 
 /* Télécharge le zip de la release `tag` vers `out_path` (UTF-16).
- * Retourne 0 si OK, -1 en cas d'erreur réseau ou d'écriture. */
+ * Le fichier est vérifié (taille et SHA-256 publiés par GitHub).
+ * Retourne 0 si OK, -1 en cas d'erreur réseau, d'écriture ou de
+ * vérification. */
 int mp_update_download(const char* tag, const wchar_t* out_path);
 
 /* Mode autonome : télécharge la dernière version et la déploie via un

@@ -57,6 +57,7 @@ static inline const char* json_skip(const char* p)
 /* Valeur de la clé `key` de l'objet obj (premier niveau), ou NULL. */
 static inline const char* json_get(const char* obj, const char* key)
 {
+    if (!obj) return NULL;
     size_t kl = strlen(key);
     const char* p = json_ws(obj);
     if (*p != '{') return NULL;

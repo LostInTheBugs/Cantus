@@ -126,6 +126,7 @@ static int host_svc_port(const char* name)
 static const char* host_svc_ips(const char* name)
 {
     if (!name) return "";
+    if (!strcmp(name, "web_code")) return g_cfg.web_code;
     if (!strcmp(name, "rest")) return g_cfg.svc_rest_ips;
     if (!strcmp(name, "upnp")) return g_cfg.svc_upnp_ips;
     if (!strcmp(name, "rtp"))  return g_cfg.svc_rtp_ips;

@@ -29,7 +29,14 @@ static HBRUSH g_bg, g_frame_br, g_peak_br, g_label_off;
 /* Identification                                                      */
 /* ------------------------------------------------------------------ */
 static const char* name(void)        { return "VUMeter"; }
-static const char* version(void)     { return "0.1.0"; }
+static const char* version(void)
+{
+#ifdef MP_BUILD_VERSION
+    return MP_BUILD_VERSION;
+#else
+    return "1.0";
+#endif
+}
 static const char* description(void) { return "VU mètre stéréo à LED (-45..0 dB, pics, clip)"; }
 static unsigned type(void)           { return MP_PLUGIN_VISUAL; }
 

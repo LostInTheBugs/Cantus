@@ -35,7 +35,7 @@
 #define PODCAST_PORT 8082
 
 #define MAX_POD 32
-#define MAX_EP  1024
+#define MAX_FEED_EP 4096   /* épisodes lus dans UN flux */
 #define MAX_ITEM 20000
 
 static const mp_host_api* g_h = NULL;
@@ -64,11 +64,24 @@ typedef struct {
 
 static podcast_t g_pods[MAX_POD];
 static int g_pod_n = 0;
-static episode_t g_eps[MAX_EP];
+static episode_t* g_eps = NULL;    /* tous flux confondus, agrandi au besoin */
 static int g_ep_n = 0;
+static int g_ep_cap = 0;
 /* Abonnements et épisodes sont partagés entre le serveur HTTP et
  * l'actualisation du démarrage. Jamais tenu pendant un téléchargement. */
 static CRITICAL_SECTION g_store_lock;
+
+/* Assure la place d'un épisode de plus. Verrou du store tenu. */
+static int eps_reserve(void)
+{
+    if (g_ep_n < g_ep_cap) return 1;
+    int nc = g_ep_cap ? g_ep_cap * 2 : 256;
+    episode_t* p = (episode_t*)realloc(g_eps, (size_t)nc * sizeof(*p));
+    if (!p) return 0;
+    g_eps = p;
+    g_ep_cap = nc;
+    return 1;
+}
 
 static void store_dir(wchar_t* out, int cap);
 static void strip_pipe(char* s);
@@ -189,7 +202,7 @@ static void store_load(void)
     f = _wfopen(path, L"r");
     if (f) {
         char line[4096];
-        while (g_ep_n < MAX_EP && fgets(line, sizeof(line), f)) {
+        while (eps_reserve() && fgets(line, sizeof(line), f)) {
             /* feed|url|title|date|dur|played|pos[|desc] */
             char* p = line;
             char* f1 = strchr(p, '|');  if (!f1) continue;
@@ -202,6 +215,7 @@ static void store_load(void)
             if (f7) *f7 = 0;
             *f1 = *f2 = *f3 = *f4 = *f5 = *f6 = 0;
             episode_t* e = &g_eps[g_ep_n];
+            memset(e, 0, sizeof(*e));
             strncpy(e->feed, p, sizeof(e->feed) - 1);
             strncpy(e->url, f1 + 1, sizeof(e->url) - 1);
             strncpy(e->title, f2 + 1, sizeof(e->title) - 1);
@@ -600,13 +614,13 @@ static int add_subscription(const char* url, char* title_out, int title_sz,
         log_line(m);
         return -1;
     }
-    /* tableau sur le tas : episode_t avec desc fait ~3,4 Ko × 1024
-     * (3,4 Mo) — la pile déborde (stack overflow sous Wine) */
-    episode_t* eps = (episode_t*)calloc(MAX_EP, sizeof(episode_t));
+    /* tableau sur le tas : episode_t avec desc fait ~3,4 Ko par
+     * épisode — la pile déborde (stack overflow sous Wine) */
+    episode_t* eps = (episode_t*)calloc(MAX_FEED_EP, sizeof(episode_t));
     if (!eps) return -1;
     int n = 0;
     char title[256];
-    parse_feed(xml, title, sizeof(title), eps, &n, MAX_EP, url);
+    parse_feed(xml, title, sizeof(title), eps, &n, MAX_FEED_EP, url);
     {
         char m[320];
         snprintf(m, sizeof(m), "Podcasts: fetched %d o, %d episodes, title '%s'",
@@ -660,7 +674,7 @@ static int add_subscription(const char* url, char* title_out, int title_sz,
         for (int j = 0; j < g_ep_n; j++)
             if (!strcmp(g_eps[j].url, eps[i].url)) { known = j; break; }
         if (known < 0) {
-            if (g_ep_n >= MAX_EP) break;
+            if (!eps_reserve()) break;
             g_eps[g_ep_n++] = eps[i];
             added++;
         } else {
@@ -1266,7 +1280,7 @@ static void handle_post(SOCKET c, const char* path, const char* body)
             }
         }
         /* épisode inconnu : on l'ajoute (cas d'un flux déjà lu avant) */
-        episode_t* e = g_ep_n < MAX_EP ? &g_eps[g_ep_n] : NULL;
+        episode_t* e = eps_reserve() ? &g_eps[g_ep_n] : NULL;
         if (e) {
             memset(e, 0, sizeof(*e));
             strncpy(e->feed, feed, sizeof(e->feed) - 1);

@@ -23,7 +23,14 @@ static HPEN   g_pens[RINGS];
 
 /* ------------------------------------------------------------------ */
 static const char* name(void)        { return "Hypnotic"; }
-static const char* version(void)     { return "0.1.0"; }
+static const char* version(void)
+{
+#ifdef MP_BUILD_VERSION
+    return MP_BUILD_VERSION;
+#else
+    return "1.0";
+#endif
+}
 static const char* description(void) { return "Tunnel hypnotique rotatif, pulsé par la musique"; }
 static unsigned type(void)           { return MP_PLUGIN_VISUAL; }
 
