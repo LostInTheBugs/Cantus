@@ -222,6 +222,13 @@ test: all core plugins-examples test-samples
 	echo "--- selftest.log ---"; cat selftest.log && \
 	grep -q "SELFTEST PASS" selftest.log
 
+# Moteur seul, piloté par son API : fichiers abîmés, playlists, flux de
+# podcasts, commandes simultanées (tests/engine_test.py)
+test-engine: all core plugins-examples
+	@mkdir -p build
+	cc -Wall -Wextra -o build/json_test tests/json_test.c && build/json_test
+	python3 tests/engine_test.py bin $(WINE)
+
 # ----------------------------------------------------------------------
 # Archive portable pour Windows 11
 # Plugins/skins non embarqués (TeamSpeak, visuels, effets, skins…) :
@@ -258,4 +265,4 @@ clean:
 	rm -rf build
 	@echo "Note : dist/*.zip (livrables) n'est pas supprimé ; utilisez 'make distclean' si besoin."
 
-.PHONY: all dirs setup plugins-examples test-samples test zip repo clean
+.PHONY: all dirs setup plugins-examples test-samples test test-engine zip repo clean

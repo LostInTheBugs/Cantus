@@ -75,19 +75,28 @@ static int host_plist_count(void)
     return n;
 }
 
-static const wchar_t* host_plist_name(int i)
+/* Copie un chemin de la playlist sous le verrou. Les copies tournent
+ * sur 64 emplacements : plusieurs threads (web, upnp…) peuvent lire en
+ * même temps. */
+static const wchar_t* plist_copy(int i, int base_only)
 {
-    static wchar_t name[512];
-    const wchar_t* full = NULL;
+    static wchar_t slots[64][MAX_PATH * 2];
+    static volatile LONG next = 0;
+    wchar_t* out = slots[(unsigned)InterlockedIncrement(&next) % 64];
+    const int cap = (int)(sizeof(slots[0]) / sizeof(slots[0][0]));
     core_plist_lock();
-    if (i >= 0 && i < g_plist_n) full = g_plist[i];
+    const wchar_t* s = i >= 0 && i < g_plist_n ? g_plist[i] : L"";
+    if (base_only) {
+        const wchar_t* b = wcsrchr(s, L'\\');
+        if (b) s = b + 1;
+    }
+    wcsncpy(out, s, (size_t)cap - 1);
     core_plist_unlock();
-    if (!full) return L"";
-    const wchar_t* b = wcsrchr(full, L'\\');
-    wcsncpy(name, b ? b + 1 : full, 511);
-    name[511] = 0;
-    return name;
+    return out;
 }
+
+static const wchar_t* host_plist_name(int i) { return plist_copy(i, 1); }
+static const wchar_t* host_plist_path(int i) { return plist_copy(i, 0); }
 
 static int host_plist_index(void)
 {
@@ -96,25 +105,7 @@ static int host_plist_index(void)
     return i;
 }
 
-static void host_plist_play(int i)
-{
-    core_plist_lock();
-    core_plist_play_index(i);
-    core_plist_unlock();
-}
-
-static const wchar_t* host_plist_path(int i)
-{
-    static wchar_t path[MAX_PATH];
-    const wchar_t* full = NULL;
-    core_plist_lock();
-    if (i >= 0 && i < g_plist_n) full = g_plist[i];
-    core_plist_unlock();
-    if (!full) return L"";
-    wcsncpy(path, full, MAX_PATH - 1);
-    path[MAX_PATH - 1] = 0;
-    return path;
-}
+static void host_plist_play(int i) { core_plist_play_index(i); }
 
 static int host_web_enabled(void) { return g_cfg.web_enabled; }
 static int host_web_port(void)    { return g_cfg.web_port; }
@@ -226,12 +217,7 @@ const unsigned char* core_get_cover(const char* path, size_t* len)
     return found ? g_cover_buf : NULL;
 }
 
-static void host_next(void)
-{
-    core_plist_lock();
-    core_plist_next();
-    core_plist_unlock();
-}
+static void host_next(void) { core_plist_next(); }
 static void host_shuffle_toggle(void)
 {
     core_plist_lock();
@@ -335,9 +321,7 @@ static LRESULT CALLBACK core_wnd_proc(HWND hwnd, UINT m, WPARAM w, LPARAM l)
         return 0;
     case WM_TIMER:
         if (w == 1) {
-            core_plist_lock();
             core_plist_tick();
-            core_plist_unlock();
             return 0;
         }
         return 0;

@@ -66,6 +66,9 @@ static podcast_t g_pods[MAX_POD];
 static int g_pod_n = 0;
 static episode_t g_eps[MAX_EP];
 static int g_ep_n = 0;
+/* Abonnements et épisodes sont partagés entre le serveur HTTP et
+ * l'actualisation du démarrage. Jamais tenu pendant un téléchargement. */
+static CRITICAL_SECTION g_store_lock;
 
 static void store_dir(wchar_t* out, int cap);
 static void strip_pipe(char* s);
@@ -430,6 +433,8 @@ static void tag_attr(const char* xml, const char* tag, const char* attr,
             const char* q = strchr(v, '\'');
             if (!q) return;
             n = (int)(q - v);
+        } else {
+            return;   /* attribut absent */
         }
     } else {
         v += strlen(pat);
@@ -627,12 +632,19 @@ static int add_subscription(const char* url, char* title_out, int title_sz,
         return -2;   /* pas un flux RSS valide */
     }
 
+    EnterCriticalSection(&g_store_lock);
     /* abonnement existant ? */
     int idx = -1;
     for (int i = 0; i < g_pod_n; i++)
         if (!strcmp(g_pods[i].url, url)) { idx = i; break; }
     if (idx < 0) {
-        if (g_pod_n >= MAX_POD) { free(eps); return -2; }
+        /* title_out absent = actualisation : le podcast vient d'être
+         * supprimé, on ne le recrée pas */
+        if (!title_out || g_pod_n >= MAX_POD) {
+            LeaveCriticalSection(&g_store_lock);
+            free(eps);
+            return title_out ? -2 : 0;
+        }
         idx = g_pod_n;
         strncpy(g_pods[idx].url, url, sizeof(g_pods[idx].url) - 1);
         g_pod_n++;
@@ -678,6 +690,7 @@ static int add_subscription(const char* url, char* title_out, int title_sz,
     if (title_out)
         strncpy(title_out, g_pods[idx].title, title_sz - 1);
     store_save();
+    LeaveCriticalSection(&g_store_lock);
     free(eps);
     return 0;
 }
@@ -685,9 +698,15 @@ static int add_subscription(const char* url, char* title_out, int title_sz,
 static int refresh_all(int* new_total)
 {
     int total = 0;
-    for (int i = 0; i < g_pod_n; i++) {
+    for (int i = 0;; i++) {
+        char url[sizeof(g_pods[0].url)];
         int added = 0;
-        add_subscription(g_pods[i].url, NULL, 0, &added);
+        EnterCriticalSection(&g_store_lock);
+        int more = i < g_pod_n;
+        if (more) strcpy(url, g_pods[i].url);
+        LeaveCriticalSection(&g_store_lock);
+        if (!more) break;
+        add_subscription(url, NULL, 0, &added);
         total += added;
     }
     if (new_total) *new_total = total;
@@ -809,7 +828,7 @@ static void log_line(const char* fmt, ...)
 static void json_escape_a(const char* in, char* out, int max)
 {
     int o = 0;
-    for (int i = 0; in[i] && o < max - 4; i++) {
+    for (int i = 0; in[i] && o < max - 7; i++) {   /* \uXXXX + \0 */
         if ((unsigned char)in[i] >= 32 && in[i] != '"' && in[i] != '\\') {
             out[o++] = in[i];
         } else {
@@ -857,16 +876,15 @@ static double json_num(const char* body, const char* key, double def)
 /* ------------------------------------------------------------------ */
 static void send_json(SOCKET c, int code, const char* body)
 {
-    char hdr[512];
-    int len = (int)strlen(body);
-    snprintf(hdr, sizeof(hdr),
-        "HTTP/1.1 %d %s\r\n"
-        "Content-Type: application/json\r\n"
-        "Content-Length: %d\r\n"
-        "Connection: close\r\n\r\n",
-        code, code == 200 ? "OK" : "Error", len);
-    send(c, hdr, (int)strlen(hdr), 0);
-    send(c, body, len, 0);
+    http_response(c, code, "application/json", body);
+}
+
+/* Envoie puis libère un tampon JSON. */
+static void send_buf(SOCKET c, http_buf* b)
+{
+    if (b->oom) send_json(c, 500, "{\"error\":\"oom\"}");
+    else http_response_len(c, 200, "application/json", b->p, (int)b->len);
+    free(b->p);
 }
 
 /* encode URL une chaîne (query string) */
@@ -957,8 +975,8 @@ static void handle_search(SOCKET c, const char* query)
         return;
     }
     /* parse les objets { ... } à la recherche des clés connues */
-    char resp[16384];
-    int o = snprintf(resp, sizeof(resp), "{\"results\":[");
+    http_buf resp = { 0 };
+    http_buf_printf(&resp, "{\"results\":[");
     int n = 0;
     const char* p = body;
     while ((p = strchr(p, '{')) != NULL) {
@@ -1007,61 +1025,56 @@ static void handle_search(SOCKET c, const char* query)
             }
             if (feed[0] && strncmp(feed, "https", 5) == 0 &&
                 strncmp(feed, "http", 4) == 0) {
-                char efeed[1024], etitle[512], eauth[512];
-                json_escape_a(feed, efeed, sizeof(efeed));
-                json_escape_a(title, etitle, sizeof(etitle));
-                json_escape_a(author, eauth, sizeof(eauth));
-                o += snprintf(resp + o, sizeof(resp) - o,
-                              "%s{\"title\":\"%s\",\"author\":\"%s\","
-                              "\"feed\":\"%s\"}",
-                              n ? "," : "", etitle, eauth, efeed);
-                n++;
-                if (o > (int)sizeof(resp) - 256) break;
+                http_buf_printf(&resp, "%s{\"title\":", n++ ? "," : "");
+                http_buf_json(&resp, title);
+                http_buf_printf(&resp, ",\"author\":");
+                http_buf_json(&resp, author);
+                http_buf_printf(&resp, ",\"feed\":");
+                http_buf_json(&resp, feed);
+                http_buf_add(&resp, "}", 1);
             }
         }
         p = end + 1;
     }
     free(body);
-    snprintf(resp + o, sizeof(resp) - o, "]}");
-    send_json(c, 200, resp);
+    http_buf_printf(&resp, "]}");
+    send_buf(c, &resp);
 }
 
 static void handle_get(SOCKET c, const char* path, const char* query)
 {
     if (!strcmp(path, "/podcasts/sources")) {
-        char body[8192];
-        int n = snprintf(body, sizeof(body), "{\"sources\":[");
+        http_buf b = { 0 };
+        http_buf_printf(&b, "{\"sources\":[");
         for (int i = 0; i < g_src_n; i++) {
-            char ename[256], eurl[1024];
-            json_escape_a(g_sources[i].name, ename, sizeof(ename));
-            json_escape_a(g_sources[i].url, eurl, sizeof(eurl));
-            n += snprintf(body + n, sizeof(body) - n,
-                          "%s{\"type\":\"%s\",\"name\":\"%s\",\"url\":\"%s\"}",
-                          i ? "," : "", g_sources[i].type, ename, eurl);
-            if (n > (int)sizeof(body) - 256) break;
+            http_buf_printf(&b, "%s{\"type\":", i ? "," : "");
+            http_buf_json(&b, g_sources[i].type);
+            http_buf_printf(&b, ",\"name\":");
+            http_buf_json(&b, g_sources[i].name);
+            http_buf_printf(&b, ",\"url\":");
+            http_buf_json(&b, g_sources[i].url);
+            http_buf_add(&b, "}", 1);
         }
-        snprintf(body + n, sizeof(body) - n, "]}");
-        send_json(c, 200, body);
+        http_buf_printf(&b, "]}");
+        send_buf(c, &b);
     } else if (!strcmp(path, "/podcasts/search")) {
         handle_search(c, query ? query : "");
     } else if (!strcmp(path, "/podcasts") || !strcmp(path, "/podcasts/")) {
-        char body[8192];
-        int n = snprintf(body, sizeof(body), "{\"podcasts\":[");
+        http_buf b = { 0 };
+        http_buf_printf(&b, "{\"podcasts\":[");
         for (int i = 0; i < g_pod_n; i++) {
             int unread = 0;
             for (int j = 0; j < g_ep_n; j++)
                 if (!strcmp(g_eps[j].feed, g_pods[i].url) && !g_eps[j].played)
                     unread++;
-            char eurl[2048], etitle[512];
-            json_escape_a(g_pods[i].url, eurl, sizeof(eurl));
-            json_escape_a(g_pods[i].title, etitle, sizeof(etitle));
-            n += snprintf(body + n, sizeof(body) - n,
-                          "%s{\"url\":\"%s\",\"title\":\"%s\",\"unread\":%d}",
-                          i ? "," : "", eurl, etitle, unread);
-            if (n > (int)sizeof(body) - 256) break;
+            http_buf_printf(&b, "%s{\"url\":", i ? "," : "");
+            http_buf_json(&b, g_pods[i].url);
+            http_buf_printf(&b, ",\"title\":");
+            http_buf_json(&b, g_pods[i].title);
+            http_buf_printf(&b, ",\"unread\":%d}", unread);
         }
-        snprintf(body + n, sizeof(body) - n, "]}");
-        send_json(c, 200, body);
+        http_buf_printf(&b, "]}");
+        send_buf(c, &b);
     } else if (!strcmp(path, "/podcasts/episodes")) {
         char feed[512];
         const char* q = query ? strstr(query, "feed=") : NULL;
@@ -1089,26 +1102,23 @@ static void handle_get(SOCKET c, const char* path, const char* query)
             dec[d] = 0;
             strncpy(feed, dec, sizeof(feed) - 1);
         }
-        /* le JSON des épisodes peut être volumineux (500+ épisodes) :
-         * buffer dynamique, pas de troncature */
-        size_t bcap = (size_t)g_ep_n * 512 + 4096;
-        char* body = (char*)malloc(bcap);
-        if (!body) { send_json(c, 500, "{\"error\":\"oom\"}"); return; }
-        int n = snprintf(body, bcap, "{\"episodes\":[");
+        http_buf b = { 0 };
+        int n = 0;
+        http_buf_printf(&b, "{\"episodes\":[");
         for (int i = 0; i < g_ep_n; i++) {
-            if (strcmp(g_eps[i].feed, feed)) continue;
-            char eurl[2048], etitle[512];
-            json_escape_a(g_eps[i].url, eurl, sizeof(eurl));
-            json_escape_a(g_eps[i].title, etitle, sizeof(etitle));
-            n += snprintf(body + n, bcap - n,
-                          "%s{\"url\":\"%s\",\"title\":\"%s\",\"date\":\"%s\","
-                          "\"dur\":%d,\"played\":%d,\"pos\":%.1f}",
-                          n > 14 ? "," : "", eurl, etitle, g_eps[i].date,
-                          g_eps[i].dur, g_eps[i].played, g_eps[i].pos);
+            const episode_t* e = &g_eps[i];
+            if (strcmp(e->feed, feed)) continue;
+            http_buf_printf(&b, "%s{\"url\":", n++ ? "," : "");
+            http_buf_json(&b, e->url);
+            http_buf_printf(&b, ",\"title\":");
+            http_buf_json(&b, e->title);
+            http_buf_printf(&b, ",\"date\":");
+            http_buf_json(&b, e->date);
+            http_buf_printf(&b, ",\"dur\":%d,\"played\":%d,\"pos\":%.1f}",
+                            e->dur, e->played, e->pos);
         }
-        snprintf(body + n, bcap - n, "]}");
-        send_json(c, 200, body);
-        free(body);
+        http_buf_printf(&b, "]}");
+        send_buf(c, &b);
     } else if (!strcmp(path, "/podcasts/episode")) {
         /* infos d'un épisode (titre + description) par URL audio —
          * utilisé par le panneau « Now playing » du client */
@@ -1149,17 +1159,18 @@ static void handle_get(SOCKET c, const char* path, const char* query)
             return;
         }
         {
-            char eurl[1024], etitle[1024], edesc[8192];
-            json_escape_a(g_eps[found].url, eurl, sizeof(eurl));
-            json_escape_a(g_eps[found].title, etitle, sizeof(etitle));
-            json_escape_a(g_eps[found].desc, edesc, sizeof(edesc));
-            char body[12000];
-            snprintf(body, sizeof(body),
-                     "{\"ok\":1,\"url\":\"%s\",\"title\":\"%s\","
-                     "\"desc\":\"%s\",\"date\":\"%s\",\"dur\":%d}",
-                     eurl, etitle, edesc, g_eps[found].date,
-                     g_eps[found].dur);
-            send_json(c, 200, body);
+            const episode_t* e = &g_eps[found];
+            http_buf b = { 0 };
+            http_buf_printf(&b, "{\"ok\":1,\"url\":");
+            http_buf_json(&b, e->url);
+            http_buf_printf(&b, ",\"title\":");
+            http_buf_json(&b, e->title);
+            http_buf_printf(&b, ",\"desc\":");
+            http_buf_json(&b, e->desc);
+            http_buf_printf(&b, ",\"date\":");
+            http_buf_json(&b, e->date);
+            http_buf_printf(&b, ",\"dur\":%d}", e->dur);
+            send_buf(c, &b);
         }
     } else {
         send_json(c, 404, "{\"error\":\"not found\"}");
@@ -1346,10 +1357,21 @@ static void handle_client(SOCKET c)
     if (!request_is_local(req)) {
         send_json(c, 403, "{\"error\":\"forbidden\"}");
     } else if (!strcmp(method, "GET")) {
+        int locked = strcmp(path, "/podcasts/search") != 0;
+        if (locked) EnterCriticalSection(&g_store_lock);
         handle_get(c, path, query);
+        if (locked) LeaveCriticalSection(&g_store_lock);
     } else if (!strcmp(method, "POST")) {
-        if (http_post_is_json(req)) handle_post(c, path, body);
-        else send_json(c, 403, "{\"error\":\"application/json required\"}");
+        if (!http_post_is_json(req)) {
+            send_json(c, 403, "{\"error\":\"application/json required\"}");
+        } else {
+            /* ces trois-là téléchargent : elles se verrouillent seules */
+            int locked = strcmp(path, "/podcasts") && strcmp(path, "/refresh") &&
+                         strcmp(path, "/download");
+            if (locked) EnterCriticalSection(&g_store_lock);
+            handle_post(c, path, body);
+            if (locked) LeaveCriticalSection(&g_store_lock);
+        }
     } else {
         send_json(c, 405, "{\"error\":\"method\"}");
     }
@@ -1444,6 +1466,7 @@ static int pl_init(mp_plugin* self, const mp_host_api* host)
 {
     (void)self;
     g_h = host;
+    InitializeCriticalSection(&g_store_lock);
     store_load();
     source_load();
     /* re-fetch les flux abonnés au démarrage (en arrière-plan : ne
@@ -1461,7 +1484,9 @@ static void pl_destroy(mp_plugin* self)
 {
     (void)self;
     server_stop();
+    EnterCriticalSection(&g_store_lock);
     store_save();
+    LeaveCriticalSection(&g_store_lock);
     g_h = NULL;
 }
 

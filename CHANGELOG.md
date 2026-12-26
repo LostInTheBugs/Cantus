@@ -2,6 +2,30 @@
 
 All notable changes to Cantus are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- **Damaged MP3 files no longer freeze playback**: unreadable parts are
+  skipped, and the next track starts normally.
+- **Engine stability**: commands sent at the same time (several clients,
+  fast next/previous) no longer crash the engine.
+- **Podcast feeds**: an `<enclosure>` without a `type` no longer crashes the
+  engine, and long episode lists are no longer cut.
+- **Podcast playlists**: the chosen episode is the one that starts, the
+  "Playlist" button no longer starts playback, and titles containing `]`,
+  `}` or quotes no longer cut the list.
+- **Podcasts ▸ Refresh** button works again.
+- **Playlist window**: refreshed even when the new list has the same length.
+- **A playlist with only unreadable files** no longer loops forever.
+
+### Changed
+- `/api/config` requires `Content-Type: application/json`, like `/api/cmd`,
+  and reads the JSON body documented in API.md.
+
+### Tests
+- `make test-engine` checks all of the above through the engine API, also in
+  the automatic build.
+
 ## [2026.09.100-c1] — 2026-12-25 — Podcasts service hardened, build repaired
 
 ### Security
@@ -1135,6 +1159,7 @@ The commands were sent and executed correctly, but **~1.5-2 s of audio remained 
 
 ### Added
 - **Skins**: 11 skins in Plugins ▸ Skins — 60s, 70s, 80s (neon), 90s, 2000s retro, vintage radio (wood & gold), Winamp, clean, kitsch, cartoon, black & white. Each skin applies a full color palette (background, text, buttons, volume, progress) instantly
+- **Podcasts ▸ Refresh** button works again.
 - **Playlist window**: playlist button (L key) — track list with the current track highlighted; double-click or Enter to play the chosen track
 - **Cover plugin** (Cover art): displays the current track's image — MP3-embedded cover (APIC frame) or cover.jpg / folder.jpg / cover.png / front.jpg placed next to the track
 

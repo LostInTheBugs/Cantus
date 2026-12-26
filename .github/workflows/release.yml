@@ -41,6 +41,7 @@ jobs:
         run: |
           make setup
           xvfb-run -a make test
+          xvfb-run -a make test-engine
 
       - name: Package
         run: make zip zip-full
