@@ -37,11 +37,11 @@ cross-compiled from Linux with MinGW-w64.
 
 ## Version
 
-`2026.09.100-c1` — see [CHANGELOG.md](CHANGELOG.md)
+`2026.12.001` — see [CHANGELOG.md](CHANGELOG.md)
 
 ## Run on Windows 11
 
-1. Copy the `bin/` folder (or unzip `dist/Cantus-2026.09.100-c1-win64.zip`)
+1. Copy the `bin/` folder (or unzip `dist/Cantus-2026.12.001-win64.zip`)
    to the Windows machine.
 2. Run `Cantus.exe`. No installation required
    (the FFmpeg DLLs are in the same folder).
